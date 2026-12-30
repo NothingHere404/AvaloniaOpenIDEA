@@ -547,7 +547,6 @@ impl Main {
         self.poll_preview(ctx, &key, project, path, &PreviewPage(PREVIEW_EDITOR_ID));
     }
 
-
     pub(super) fn on_active_editor(&mut self, project: &Project, path: &str) {
         self.windows.entry(project_key(project)).or_default().active_xaml = Some(path.to_string());
         self.arm_decompile_timer();
