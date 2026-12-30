@@ -20,18 +20,23 @@ use openidea_plugin::text;
 use openidea_plugin::views::{Body, View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
     Context, Diagnostic, Error, Event, EventKind, FileKind, FileStat, Invocation, Location, LogLevel,
-    NotificationLevel, PickItem, Plugin, Position, Project, Range, Severity, register_plugin,
+    NotificationLevel, Plugin, Position, Project, Range, Severity, register_plugin,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use diagnostics::csharp_diagnostics;
+use util::{
+    BuildInfo, base_name, build_info, chinese_ui, ensure_axsg_lsp, ensure_tool_files, find_csproj,
+    is_axaml, is_viewmodel_candidate, join, norm, parent_dir, preview_path_key,
+    preview_startup_project, project_key, rel_in_project, same_path, tail, xml_tag_text,
+};
 
 mod axaml_diagnostics;
 mod xaml_events;
 mod xaml_values;
-
-fn chinese_ui() -> bool {
-    host::locale().split(['-', '_']).next().is_some_and(|language| language.eq_ignore_ascii_case("zh"))
-}
+mod commands;
+mod diagnostics;
+mod util;
 
 const PREVIEW_EDITOR_ID: &str = "preview";
 const PREVIEW_IDLE_TIMER: &str = "preview-idle";
@@ -169,13 +174,6 @@ impl CachedLocation {
             ),
         }
     }
-}
-
-#[derive(Clone)]
-struct BuildInfo {
-    target_path: String,
-    host_app: String,
-    executable: bool,
 }
 
 #[derive(Clone)]
@@ -444,76 +442,6 @@ fn preview_disabled_notice() -> &'static str {
     "Live preview is disabled. Enable \"Enable live preview\" in Settings › Plugins › Avalonia UI to use the previewer again."
 }
 
-// ---------------------------------------------------------------------------
-// Small path helpers (paths may come with either separator)
-// ---------------------------------------------------------------------------
-
-fn norm(path: &str) -> String {
-    path.replace('\\', "/")
-}
-
-fn trim_dir(path: &str) -> &str {
-    path.trim_end_matches(['/', '\\'])
-}
-
-fn parent_dir(path: &str) -> &str {
-    let p = trim_dir(path);
-    match p.rfind(['/', '\\']) {
-        Some(i) => &p[..i],
-        None => "",
-    }
-}
-
-fn join(dir: &str, name: &str) -> String {
-    format!("{}/{}", trim_dir(dir), name.trim_start_matches(['/', '\\']))
-}
-
-fn is_axaml(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".axaml") || lower.ends_with(".xaml")
-}
-
-/// Project-relative path of `path`, prefixed with `/`, as Avalonia's previewer expects.
-fn rel_in_project(project_dir: &str, path: &str) -> String {
-    let dir = format!("{}/", norm(project_dir).trim_end_matches('/'));
-    let p = norm(path);
-    if p.len() > dir.len() && p.get(..dir.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(&dir)) {
-        format!("/{}", &p[dir.len()..])
-    } else {
-        format!("/{}", p.rsplit('/').next().unwrap_or(&p))
-    }
-}
-
-fn base_name(path: &str) -> &str {
-    path.rsplit(|c| c == '/' || c == '\\')
-        .next()
-        .unwrap_or(path)
-}
-
-/// Candidate ViewModel file for the background MVVM index. Files with an
-/// explicit `x:DataType` or a view-matching name are also found on demand.
-fn is_viewmodel_candidate(path: &str) -> bool {
-    let name = base_name(path).to_ascii_lowercase();
-    name.contains("viewmodel") || name.ends_with("vm.cs")
-}
-
-/// Compares two paths from different host APIs, ignoring separator style and case.
-fn same_path(a: &str, b: &str) -> bool {
-    norm(a).eq_ignore_ascii_case(&norm(b))
-}
-
-fn preview_path_key(path: &str) -> String {
-    norm(path).to_ascii_lowercase()
-}
-
-/// Identifies the project window a previewer session belongs to.
-fn project_key(project: &Project) -> String {
-    project
-        .root()
-        .map(|root| norm(&root).to_ascii_lowercase())
-        .unwrap_or_default()
-}
-
 /// True when `path` belongs to an open editor that is not the focused one.
 /// OpenIDEA keeps recently used tabs mounted: their preview pages keep polling
 /// the plugin after the user switches to another `.axaml` tab. Those background
@@ -534,15 +462,6 @@ fn focused_axaml(ctx: &Invocation) -> Option<String> {
     }
 }
 
-fn tail(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        text.to_string()
-    } else {
-        text.chars().skip(count - max_chars).collect()
-    }
-}
-
 /// True when the embedded AXAML checks report errors for `text` (XML syntax,
 /// unknown property or invalid literal). Preview updates are withheld until
 /// the document is valid again, keeping the last good picture on screen while
@@ -551,315 +470,6 @@ fn preview_xaml_has_errors(text: &str) -> bool {
     axaml_diagnostics::check(text, false)
         .into_iter()
         .any(|diagnostic| diagnostic.severity == Severity::Error)
-}
-
-// ---------------------------------------------------------------------------
-// New Avalonia files and language-server bootstrap
-// ---------------------------------------------------------------------------
-
-const LSP_PACKAGE: &str = "XamlToCSharpGenerator.LanguageServer.Tool";
-
-/// The Project view passes `{ path, paths }` to context-menu commands. Other
-/// callers pass a plain path. Accept both.
-fn command_path(arg: Option<&str>) -> Option<String> {
-    let arg = arg?.trim();
-    if arg.is_empty() {
-        return None;
-    }
-    if let Ok(value) = serde_json::from_str::<Value>(arg) {
-        if let Some(path) = value.get("path").and_then(Value::as_str) {
-            return Some(path.to_string());
-        }
-        if let Some(paths) = value.get("paths").and_then(Value::as_array) {
-            if let Some(path) = paths.first().and_then(Value::as_str) {
-                return Some(path.to_string());
-            }
-        }
-        if let Some(path) = value.as_str() {
-            return Some(path.to_string());
-        }
-        if let Some(path) = value
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-        {
-            return Some(path.to_string());
-        }
-        return None;
-    }
-    Some(arg.to_string())
-}
-
-fn looks_like_file(path: &str) -> bool {
-    let name = base_name(path);
-    name.contains('.') && !name.starts_with('.')
-}
-
-/// Resolves a selected path (absolute or project-relative) to the directory a
-/// new view file should be created in.
-fn resolve_target_dir(project: &Project, path: &str) -> Option<String> {
-    let path = path.trim();
-    if path.is_empty() {
-        return None;
-    }
-    let normalized = norm(path);
-    let candidate = if (normalized.len() >= 2 && normalized.as_bytes()[1] == b':')
-        || normalized.starts_with('/')
-        || normalized.starts_with("//")
-    {
-        normalized
-    } else {
-        let root = project.root().ok()?;
-        join(&root, &normalized)
-    };
-    let candidate = trim_dir(&candidate).to_string();
-    if candidate.is_empty() {
-        return None;
-    }
-    match project.stat(&candidate) {
-        Ok(stat) if stat.kind == FileKind::Directory => Some(candidate),
-        Ok(stat) if stat.kind == FileKind::File => Some(parent_dir(&candidate).to_string()),
-        _ if looks_like_file(&candidate) => Some(parent_dir(&candidate).to_string()),
-        _ => Some(candidate),
-    }
-}
-
-fn target_dir_from(
-    ctx: &Invocation,
-    arg: Option<&str>,
-    project: &Project,
-) -> Result<String, Error> {
-    // Right-clicking in the Project view puts the clicked file/folder into the
-    // invocation; prefer it so a file open in another folder cannot redirect
-    // the new view to the wrong directory.
-    for path in ctx.selected_paths() {
-        if let Some(dir) = resolve_target_dir(project, &path) {
-            return Ok(dir);
-        }
-    }
-    if let Some(path) = command_path(arg) {
-        if let Some(dir) = resolve_target_dir(project, &path) {
-            return Ok(dir);
-        }
-    }
-    if let Some(editor) = ctx.editor() {
-        let path = editor.path();
-        if !path.is_empty() {
-            return Ok(norm(parent_dir(&path)));
-        }
-    }
-    Ok(norm(&project.root()?))
-}
-
-fn relative_dir(from: &str, to: &str) -> String {
-    let from = norm(from);
-    let to = norm(to);
-    let from = trim_dir(&from);
-    let to = trim_dir(&to);
-    if from.is_empty() {
-        return to.trim_start_matches('/').to_string();
-    }
-    if to.len() <= from.len() || to.as_bytes()[from.len()] != b'/' {
-        return String::new();
-    }
-    match (to.get(..from.len()), to.get(from.len() + 1..)) {
-        (Some(head), Some(rest)) if head.eq_ignore_ascii_case(from) => rest.to_string(),
-        _ => String::new(),
-    }
-}
-
-fn extract_root_namespace(csproj: &str) -> Option<String> {
-    let start = csproj.find("<RootNamespace>")? + "<RootNamespace>".len();
-    let rest = &csproj[start..];
-    let end = rest.find("</RootNamespace>")?;
-    let value = rest[..end].trim();
-    if value.is_empty() {
-        None
-    } else {
-        Some(value.to_string())
-    }
-}
-
-/// Expands the MSBuild property references commonly used in `RootNamespace`.
-fn expand_root_namespace(value: &str, project_name: &str) -> String {
-    value
-        .replace("$(MSBuildProjectName)", project_name)
-        .replace("$(AssemblyName)", project_name)
-}
-
-fn sanitize_namespace_segment(segment: &str) -> String {
-    let mut out = String::new();
-    for (i, c) in segment.chars().enumerate() {
-        if c.is_alphanumeric() || c == '_' {
-            if i == 0 && c.is_numeric() {
-                out.push('_');
-            }
-            out.push(c);
-        } else {
-            out.push('_');
-        }
-    }
-    if out.is_empty() {
-        "Segment".to_string()
-    } else {
-        out
-    }
-}
-
-/// Namespace of a folder: `<RootNamespace>` of the nearest .csproj plus the
-/// folder path below it, with separators replaced by dots.
-fn namespace_for_dir(project: &Project, dir: &str) -> Result<String, Error> {
-    let probe = join(dir, "__namespace_probe__.cs");
-    let csproj = find_csproj(project, &probe)?;
-    let csproj_dir = parent_dir(&csproj);
-    let text = project.read_file(&csproj)?;
-    let project_name = base_name(&csproj)
-        .rsplit_once('.')
-        .map(|(stem, _)| stem.to_string())
-        .unwrap_or_else(|| base_name(&csproj).to_string());
-    let root = extract_root_namespace(&text)
-        .map(|value| expand_root_namespace(&value, &project_name))
-        .filter(|value| !value.contains("$("))
-        .unwrap_or_else(|| project_name.clone());
-    let mut parts: Vec<String> = root
-        .split('.')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    if parts.is_empty() {
-        parts.push(sanitize_namespace_segment(&project_name));
-    }
-    for segment in relative_dir(csproj_dir, dir).split(['/', '\\']) {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            continue;
-        }
-        parts.push(sanitize_namespace_segment(segment));
-    }
-    Ok(parts.join("."))
-}
-
-fn validate_class_name(name: &str) -> Result<(), Error> {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return Err(Error::Failed("The name cannot be empty.".into()));
-    };
-    if !(first.is_alphabetic() || first == '_') || !chars.all(|c| c.is_alphanumeric() || c == '_') {
-        return Err(Error::Failed(
-            "Use a C# identifier: letters, digits and '_', starting with a letter or '_'.".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn paired_file_contents(kind: &str, name: &str, namespace: &str) -> (String, String) {
-    let (root, size, base) = if kind == "Window" {
-        ("Window", " Width=\"800\" Height=\"450\"", "Window")
-    } else {
-        ("UserControl", "", "UserControl")
-    };
-    let axaml = format!(
-        "<{root} xmlns=\"https://github.com/avaloniaui\"\n\
-         \x20        xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\"\n\
-         \x20        x:Class=\"{namespace}.{name}\"{size}>\n\
-         \x20   <Grid>\n\
-         \x20   </Grid>\n\
-         </{root}>\n"
-    );
-    let code_behind = format!(
-        "using Avalonia.Controls;\n\n\
-         namespace {namespace}\n\
-         {{\n\
-         \x20   public partial class {name} : {base}\n\
-         \x20   {{\n\
-         \x20       public {name}()\n\
-         \x20       {{\n\
-         \x20           InitializeComponent();\n\
-         \x20       }}\n\
-         \x20   }}\n\
-         }}\n"
-    );
-    (axaml, code_behind)
-}
-
-/// Major version of the .NET SDK selected for `project` (it honours a
-/// `global.json` because the command runs in the project directory).
-fn dotnet_sdk_major(project: &Project) -> Option<u32> {
-    let out = host::run_command(
-        &Command::new("dotnet").args(["--version"]),
-        Some(project),
-        None,
-    )
-    .ok()?;
-    if out.status != Some(0) {
-        return None;
-    }
-    out.stdout.trim().split('.').next()?.parse().ok()
-}
-
-/// Installs the XAML language server once. Everything is best-effort: no
-// permission or .NET SDK means no failure of the plugin itself.
-fn ensure_axsg_lsp() {
-    let list = match host::run_command(
-        &Command::new("dotnet").args(["tool", "list", "--global"]),
-        None,
-        None,
-    ) {
-        Ok(output) => output,
-        Err(e) => {
-            host::log(
-                LogLevel::Debug,
-                &format!("Cannot check global .NET tools: {e}"),
-            );
-            return;
-        }
-    };
-    if list.status != Some(0) {
-        host::log(
-            LogLevel::Debug,
-            &format!("dotnet tool list failed: {}", tail(&list.stderr, 1000)),
-        );
-        return;
-    }
-    if list
-        .stdout
-        .to_ascii_lowercase()
-        .contains("xamltocsharpgenerator.languageserver.tool")
-    {
-        return;
-    }
-    let output = match host::run_command(
-        &Command::new("dotnet").args(["tool", "install", "--global", LSP_PACKAGE, "--prerelease"]),
-        None,
-        None,
-    ) {
-        Ok(output) => output,
-        Err(e) => {
-            host::notify(
-                NotificationLevel::Warning,
-                "Avalonia language server",
-                &format!("Could not install axsg-lsp automatically: {e}"),
-            );
-            return;
-        }
-    };
-    let combined = format!("{}{}", output.stdout, output.stderr);
-    if output.status == Some(0) || combined.to_ascii_lowercase().contains("already installed") {
-        host::notify(
-            NotificationLevel::Info,
-            "Avalonia language server installed",
-            "axsg-lsp is ready. Restart OpenIDEA so the IDE can discover it for XAML completion and navigation.",
-        );
-    } else {
-        host::notify(
-            NotificationLevel::Warning,
-            "Avalonia language server",
-            &format!(
-                "Automatic installation of axsg-lsp failed:\n{}\nInstall it manually with: dotnet tool install --global XamlToCSharpGenerator.LanguageServer.Tool --prerelease",
-                tail(&combined, 700)
-            ),
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1653,21 +1263,6 @@ fn bridge_dir() -> Result<String, Error> {
     host::fs::plugin_dir()
 }
 
-fn ensure_tool_files(dir: &str, files: &[(&str, &[u8])], what: &str) -> Result<(), Error> {
-    for (name, bytes) in files {
-        let path = join(dir, name);
-        let up_to_date = host::fs::read_bytes(&path)
-            .map(|b| b.as_slice() == *bytes)
-            .unwrap_or(false);
-        if !up_to_date {
-            host::fs::write_bytes(&path, bytes).map_err(|e| {
-                Error::Failed(format!("Cannot write the embedded {what} file {path}: {e}"))
-            })?;
-        }
-    }
-    Ok(())
-}
-
 fn ensure_bridge(dir: &str) -> Result<(), Error> {
     ensure_tool_files(dir, &BRIDGE_FILES, "bridge")
 }
@@ -1853,145 +1448,6 @@ fn decompiled_xaml_target(
             member: token.to_string(),
         },
     ))
-}
-
-fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&format!("</{tag}>"))? + start;
-    let value = xml[start..end].trim();
-    (!value.is_empty()).then(|| value.to_string())
-}
-
-fn find_csproj(project: &Project, xaml_path: &str) -> Result<String, Error> {
-    let root = norm(&project.root()?);
-    let root_prefix = format!("{}/", root.trim_end_matches('/'));
-    let path = norm(xaml_path);
-    let relative = path.get(..root_prefix.len())
-        .filter(|prefix| prefix.eq_ignore_ascii_case(&root_prefix))
-        .and_then(|_| path.get(root_prefix.len()..))
-        .filter(|relative| !relative.is_empty() && !relative.split('/').any(|part| matches!(part, "" | "." | "..")))
-        .ok_or_else(|| Error::Failed(format!("{xaml_path} is not inside the open workspace {root}. Open the folder containing the Avalonia project and this file.")))?;
-
-    let mut dir = parent_dir(relative);
-    loop {
-        let absolute_dir = if dir.is_empty() {
-            root.trim_end_matches('/').to_string()
-        } else {
-            join(&root, dir)
-        };
-        let dir_name = base_name(&absolute_dir);
-        if !dir_name.is_empty() && !dir_name.ends_with(':') {
-            let candidate = join(&absolute_dir, &format!("{dir_name}.csproj"));
-            if project.stat(&candidate).is_ok_and(|stat| stat.kind == FileKind::File) {
-                return Ok(candidate);
-            }
-        }
-
-        let glob_dir = dir.replace('[', "[[]").replace('?', "[?]").replace('*', "[*]")
-            .replace('{', "[{]").replace('}', "[}]");
-        let glob = if dir.is_empty() { "*.csproj".into() } else { format!("{glob_dir}/*.csproj") };
-        let mut matches = project.find_files(&glob, 64)?.into_iter()
-            .filter(|candidate| same_path(parent_dir(candidate), &absolute_dir));
-        if let Some(first) = matches.next() {
-            if let Some(second) = matches.next() {
-                return Err(Error::Failed(format!("Multiple .csproj files can own {xaml_path}: {} and {}. The preview cannot select one safely.", base_name(&first), base_name(&second))));
-            }
-            return Ok(first);
-        }
-        if dir.is_empty() { break; }
-        dir = parent_dir(dir);
-    }
-    Err(Error::Failed(format!("No .csproj was found from {xaml_path} up to workspace {root}. Open the folder containing the Avalonia .csproj, and check that it is visible to the workspace.")))
-}
-
-/// Parses the JSON printed by property-only MSBuild evaluation.
-fn parse_props(stdout: &str, csproj: &str) -> Result<BuildInfo, String> {
-    let start = stdout.find('{').ok_or("no JSON in the MSBuild output")?;
-    let end = stdout.rfind('}').ok_or("no JSON in the MSBuild output")?;
-    let value: Value = serde_json::from_str(&stdout[start..=end]).map_err(|e| e.to_string())?;
-    let props = value
-        .get("Properties")
-        .ok_or("the MSBuild output has no Properties object")?;
-    let get = |key: &str| {
-        props
-            .get(key)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
-    let target_path = get("TargetPath").ok_or_else(|| format!("TargetPath is empty for {csproj}"))?;
-    let host_app = get("AvaloniaPreviewerNetCoreToolPath").unwrap_or_default();
-    Ok(BuildInfo {
-        target_path,
-        host_app,
-        executable: get("OutputType").is_some_and(|kind| matches!(kind.as_str(), "Exe" | "WinExe")),
-    })
-}
-
-fn build_info(project: &Project, csproj: &str) -> Result<BuildInfo, Error> {
-    let out = host::run_command(
-        &Command::new("dotnet").args([
-            "msbuild",
-            csproj,
-            "-nologo",
-            "-p:Configuration=Debug",
-            "-getProperty:TargetPath,AvaloniaPreviewerNetCoreToolPath,OutputType",
-        ]),
-        Some(project),
-        None,
-    )?;
-    parse_props(&out.stdout, csproj).map_err(|e| {
-        Error::Failed(format!(
-            "{e}\n{}",
-            tail(&format!("{}{}", out.stdout, out.stderr), 3000)
-        ))
-    })
-}
-
-fn reference_includes(project_xml: &str) -> impl Iterator<Item = &str> {
-    project_xml.split("<ProjectReference").skip(1).filter_map(|node| {
-        let tag = node.split_once('>')?.0;
-        let include = tag.split_once("Include")?.1.trim_start().strip_prefix('=')?.trim_start();
-        let quote = include.chars().next().filter(|quote| matches!(quote, '\'' | '"'))?;
-        Some(include[1..].split_once(quote)?.0)
-    })
-}
-
-fn normalized_reference(project_file: &str, reference: &str) -> String {
-    let reference = norm(reference);
-    let path = if reference.starts_with('/') || reference.as_bytes().get(1) == Some(&b':') {
-        reference
-    } else {
-        join(parent_dir(project_file), &reference)
-    };
-    let mut parts = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "." => {}
-            ".." => { parts.pop(); }
-            _ => parts.push(part),
-        }
-    }
-    parts.join("/")
-}
-
-fn preview_startup_project(project: &Project, library: &str) -> Result<String, Error> {
-    let mut candidates: Vec<String> = project.find_files("**/*.csproj", 500)?.into_iter().filter(|path| {
-        !same_path(path, library) && project.read_file(path).is_ok_and(|xml| {
-            xml_tag_text(&xml, "OutputType").is_some_and(|kind| matches!(kind.as_str(), "Exe" | "WinExe"))
-                && reference_includes(&xml).any(|reference| same_path(&normalized_reference(path, reference), library))
-        })
-    }).collect();
-    if candidates.len() == 1 {
-        return Ok(candidates.pop().unwrap());
-    }
-    Err(Error::Failed(if candidates.is_empty() {
-        format!("{} is a class library. Open a workspace containing an Avalonia desktop executable that directly references it, then click Retry.", base_name(library))
-    } else {
-        format!("Multiple executable projects reference {}: {}. Open a workspace containing just the intended Avalonia startup project and its library, then click Retry.", base_name(library), candidates.join(", "))
-    }))
 }
 
 fn send_update(session: &mut Session, text: &str, rel: &str, skip_design_context: Option<&str>) -> Result<(), Error> {
@@ -3203,238 +2659,6 @@ impl Main {
         items
     }
 
-    fn axaml_diagnostics(&mut self, doc: &EditorDocument) -> Vec<Diagnostic> {
-        let chinese = chinese_ui();
-        let mut out = axaml_diagnostics::check(&doc.text, chinese);
-        if out.iter().any(|item| item.severity == Severity::Error) {
-            return out;
-        }
-        if !doc.text.contains("Command=") {
-            return out;
-        }
-        let members = self.cached_mvvm_members();
-        let known: HashSet<&str> = members.map(|member| member.name.as_str()).collect();
-        if known.is_empty() {
-            return Vec::new();
-        }
-        let mut running = 0usize;
-        for line_with_end in doc.text.split_inclusive('\n') {
-            let line = line_with_end.trim_end_matches(['\n', '\r']);
-            let line_start = running;
-            running += line_with_end.len();
-            let Some(cmd) = line.find("Command=") else {
-                continue;
-            };
-            let rest = &line[cmd + "Command=".len()..];
-            let Some(bind) = rest.find("{Binding") else {
-                continue;
-            };
-            let after = &rest[bind + "{Binding".len()..];
-            let expr = after.split(['}', ',']).next().unwrap_or("").trim();
-            if expr.is_empty()
-                || expr.contains('.')
-                || expr.contains("ElementName")
-                || expr.contains("StaticResource")
-                || expr.contains("RelativeSource")
-                || expr.contains("x:Static")
-            {
-                continue;
-            }
-            let leading = after.len() - after.trim_start().len();
-            let expr_start =
-                line_start + cmd + "Command=".len() + bind + "{Binding".len() + leading;
-            let range = range_for(&doc.text, expr_start, expr_start + expr.len());
-            if let Some(base) = expr.strip_suffix("Command") {
-                if base.is_empty() || known.contains(expr) {
-                    continue;
-                }
-                if known.contains(format!("{base}Command").as_str()) {
-                    out.push(
-                        Diagnostic::new(
-                            range,
-                            Severity::Warning,
-                            if chinese { format!("未找到命令 `{expr}`，请绑定到 `{base}Command`。") } else { format!("No command named `{expr}` was found; bind to `{base}Command` instead.") },
-                        )
-                        .code("AVXAML001"),
-                    );
-                }
-            } else if known.contains(format!("{expr}Command").as_str()) {
-                out.push(
-                    Diagnostic::new(
-                        range,
-                        Severity::Warning,
-                        if chinese { format!("未找到命令 `{expr}`，Toolkit 生成的名称是 `{expr}Command`。") } else { format!("No command named `{expr}` was found; the Toolkit generates `{expr}Command`.") },
-                    )
-                    .code("AVXAML001"),
-                );
-            } else if !known.contains(expr) {
-                out.push(
-                    Diagnostic::new(
-                        range,
-                        Severity::Warning,
-                        if chinese { format!("项目的 ViewModel 中未找到声明或生成的命令 `{expr}`。") } else { format!("No generated or declared command named `{expr}` was found in the project's ViewModels.") },
-                    )
-                    .code("AVXAML002"),
-                );
-            }
-        }
-        out
-    }
-
-    fn create_paired_files(
-        &mut self,
-        ctx: &Invocation,
-        arg: Option<&str>,
-        kind: &str,
-    ) -> Result<Option<String>, Error> {
-        let Some(project) = ctx.project() else {
-            host::notify(
-                NotificationLevel::Warning,
-                "Avalonia",
-                "Open a folder first, then add an Avalonia file from the Project view.",
-            );
-            return Ok(None);
-        };
-        let dir = target_dir_from(ctx, arg, &project)?;
-        let namespace = namespace_for_dir(&project, &dir)?;
-        let default_name = if kind == "Window" {
-            "Window1"
-        } else {
-            "UserControl1"
-        };
-        let Some(input) = host::input(&format!("Avalonia: new {kind} name"), Some(default_name))?
-        else {
-            return Ok(None);
-        };
-        let mut name = input.trim();
-        if let Some(stem) = name
-            .strip_suffix(".axaml.cs")
-            .or_else(|| name.strip_suffix(".axaml"))
-        {
-            name = stem;
-        }
-        validate_class_name(name)?;
-        let name = name.to_string();
-
-        let axaml_path = join(&dir, &format!("{name}.axaml"));
-        let code_path = join(&dir, &format!("{name}.axaml.cs"));
-        for path in [&axaml_path, &code_path] {
-            if project.exists(path).unwrap_or(false) {
-                return Err(Error::Failed(format!("{path} already exists.")));
-            }
-        }
-        let (axaml, code_behind) = paired_file_contents(kind, &name, &namespace);
-        project.write_file(&axaml_path, &axaml)?;
-        project.write_file(&code_path, &code_behind)?;
-        let _ = host::open_location(&axaml_path, 0, 0);
-        host::notify(
-            NotificationLevel::Info,
-            "Avalonia files created",
-            &format!("{axaml_path}\n{code_path}\nNamespace: {namespace}"),
-        );
-        Ok(None)
-    }
-
-    fn new_project(&mut self, ctx: &Invocation) -> Result<Option<String>, Error> {
-        let Some(project) = ctx.project() else {
-            host::notify(
-                NotificationLevel::Warning,
-                "Avalonia",
-                "Open a folder first (File › Open), then run Avalonia: New Project again. The project is created inside the open folder.",
-            );
-            return Ok(None);
-        };
-        let Some(template) = host::pick(
-            "Avalonia: choose a project template",
-            &[
-                PickItem::new("avalonia.mvvm", "Avalonia MVVM App")
-                    .description("Recommended: views, view models and CommunityToolkit.Mvvm"),
-                PickItem::new("avalonia.app", "Avalonia App")
-                    .description("Minimal code-behind application"),
-                PickItem::new("avalonia.xplat", "Avalonia Cross-Platform Solution")
-                    .description("Desktop plus Android, iOS and browser heads"),
-            ],
-        )?
-        else {
-            return Ok(None);
-        };
-        let Some(name) = host::input("Avalonia: project name", Some("MyAvaloniaApp"))? else {
-            return Ok(None);
-        };
-        let name = name.trim().to_string();
-        if name.is_empty()
-            || name.starts_with('.')
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        {
-            host::notify(
-                NotificationLevel::Error,
-                "Avalonia",
-                "Use a project name made of letters, digits, '_', '-' or '.' (no spaces or path separators).",
-            );
-            return Ok(None);
-        }
-        let root = project.root()?;
-        let task = host::begin_task("Creating Avalonia project", false);
-
-        let list = host::run_command(
-            &Command::new("dotnet").args(["new", "list", "avalonia"]),
-            Some(&project),
-            None,
-        );
-        let installed = list
-            .map(|o| o.stdout.to_ascii_lowercase().contains("avalonia.app"))
-            .unwrap_or(false);
-        if !installed {
-            task.report(0, Some(2), Some("Installing Avalonia.Templates"));
-            let out = host::run_command(
-                &Command::new("dotnet").args(["new", "install", "Avalonia.Templates"]),
-                Some(&project),
-                None,
-            )?;
-            if out.status != Some(0) {
-                return Err(Error::Failed(format!(
-                    "Could not install Avalonia.Templates:\n{}",
-                    tail(&format!("{}{}", out.stdout, out.stderr), 3000)
-                )));
-            }
-        }
-        task.report(1, Some(2), Some("Running dotnet new"));
-        let mut command = Command::new("dotnet").args([
-            "new",
-            &template,
-            "-o",
-            &name,
-            "-n",
-            &name,
-            "--no-restore",
-        ]);
-        // Avalonia 12 templates default to net11.0 even when the selected SDK is
-        // .NET 10; ask for net10.0 explicitly so new projects build on the
-        // minimum supported SDK (and on Windows 10 machines with .NET 10 only).
-        if dotnet_sdk_major(&project).is_some_and(|major| major <= 10) {
-            command = command.arg("-f").arg("net10.0");
-        }
-        let out = host::run_command(&command, Some(&project), None)?;
-        if out.status != Some(0) {
-            return Err(Error::Failed(format!(
-                "dotnet new {template} failed:\n{}",
-                tail(&format!("{}{}", out.stdout, out.stderr), 3000)
-            )));
-        }
-        let new_dir = join(&root, &name);
-        host::notify(
-            NotificationLevel::Info,
-            "Avalonia project created",
-            &format!(
-                "{new_dir}\nOpen the new window and edit any .axaml file: the Avalonia Preview opens beside it."
-            ),
-        );
-        let _ = host::open_project(&new_dir, true);
-        Ok(None)
-    }
-
     /// Go to Definition for `.axaml`: bindings to ViewModel members (including
     /// generator-produced ones), event handlers and types in code-behind,
     /// `StaticResource`/element-name references in the same document, and
@@ -4061,111 +3285,6 @@ impl Main {
     }
 }
 
-fn csharp_diagnostics(doc: &EditorDocument) -> Vec<Diagnostic> {
-    let symbols = scan_mvvm(&doc.text);
-    let mut out = Vec::new();
-
-    if symbols.observable_attribute
-        && !symbols.uses_component_model
-        && !doc
-            .text
-            .contains("CommunityToolkit.Mvvm.ComponentModel.ObservableProperty")
-    {
-        out.push(
-            Diagnostic::new(
-                find_range(&doc.text, "[ObservableProperty"),
-                Severity::Warning,
-                "Add `using CommunityToolkit.Mvvm.ComponentModel;` for [ObservableProperty].",
-            )
-            .code("AVMVVM001"),
-        );
-    }
-    if symbols.relay_attribute
-        && !symbols.uses_input
-        && !doc
-            .text
-            .contains("CommunityToolkit.Mvvm.Input.RelayCommand")
-    {
-        out.push(
-            Diagnostic::new(
-                find_range(&doc.text, "[RelayCommand"),
-                Severity::Warning,
-                "Add `using CommunityToolkit.Mvvm.Input;` for [RelayCommand].",
-            )
-            .code("AVMVVM002"),
-        );
-    }
-    if (symbols.observable_attribute || symbols.relay_attribute) && !symbols.partial_type {
-        out.push(
-            Diagnostic::new(
-                line_range(&doc.text, symbols.first_generator_line.unwrap_or(0)),
-                Severity::Warning,
-                "CommunityToolkit.Mvvm generators require a `partial` class. Add `partial` to the class declaration.",
-            )
-            .code("AVMVVM003"),
-        );
-    }
-    for (line, field) in &symbols.field_naming {
-        out.push(
-            Diagnostic::new(
-                line_range(&doc.text, *line),
-                Severity::Hint,
-                format!(
-                    "The Toolkit expects lowerCamel, _lowerCamel or m_lowerCamel fields; `{field}` may generate an unexpected property name."
-                ),
-            )
-            .code("AVMVVM004"),
-        );
-    }
-
-    let mut known_members: HashSet<String> = HashSet::new();
-    for member in symbols
-        .properties
-        .iter()
-        .chain(symbols.commands.iter())
-        .chain(symbols.hooks.iter())
-    {
-        known_members.insert(member.name.clone());
-    }
-    for method in &symbols.methods {
-        known_members.insert(method.clone());
-    }
-    for can_execute in &symbols.can_execute {
-        if !known_members.contains(can_execute) {
-            out.push(
-                Diagnostic::new(
-                    find_range(&doc.text, can_execute),
-                    Severity::Warning,
-                    format!(
-                        "`{can_execute}` is used as CanExecute but is not declared in this file."
-                    ),
-                )
-                .code("AVMVVM005"),
-            );
-        }
-    }
-
-    let known_commands: HashSet<String> = symbols
-        .commands
-        .iter()
-        .map(|m| m.name.clone())
-        .chain(symbols.manual_commands.iter().cloned())
-        .collect();
-    for command in &symbols.notified_commands {
-        if !known_commands.contains(command) {
-            out.push(
-                Diagnostic::new(
-                    find_range(&doc.text, command),
-                    Severity::Warning,
-                    format!("`{command}` is not a generated or declared command in this file."),
-                )
-                .code("AVMVVM006"),
-            );
-        }
-    }
-    out
-}
-
 impl Providers for Main {
     fn completion(
         &mut self,
@@ -4349,32 +3468,7 @@ impl Plugin for Main {
         ctx: &Invocation,
         arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
-        match id {
-            "preview" | "restart-preview" => {
-                if !preview_enabled() {
-                    self.enter_preview_disabled();
-                    host::notify(NotificationLevel::Info, "Avalonia", preview_disabled_notice());
-                    let _ = host::open_settings(None);
-                } else if let (Some(project), Some(path)) = (ctx.project(), focused_axaml(ctx)) {
-                    if id == "restart-preview" {
-                        self.reset_preview(&project_key(&project), &path);
-                    } else {
-                        host::notify(NotificationLevel::Info, "Avalonia", "Choose Editor and Preview or Preview Only in the AXAML editor header.");
-                    }
-                } else {
-                    host::notify(NotificationLevel::Info, "Avalonia", "Open an .axaml file to preview it.");
-                }
-                Ok(None)
-            }
-            "preview-settings" => {
-                host::open_settings(None)?;
-                Ok(None)
-            }
-            "new-project" => self.new_project(ctx),
-            "new-user-control" => self.create_paired_files(ctx, arg, "UserControl"),
-            "new-window" => self.create_paired_files(ctx, arg, "Window"),
-            other => Err(Error::NotFound(format!("command {other}"))),
-        }
+        commands::run_command(self, id, ctx, arg)
     }
 }
 
@@ -4436,19 +3530,6 @@ register_plugin!(Main, views, providers, diagnostics, completion_list);
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn relative_xaml_paths_use_forward_slashes() {
-        assert_eq!(
-            rel_in_project(r"D:\src\App", r"D:\src\App\Views\MainWindow.axaml"),
-            "/Views/MainWindow.axaml"
-        );
-        assert_eq!(
-            rel_in_project("/home/me/App", "/home/me/App/Views/Main.axaml"),
-            "/Views/Main.axaml"
-        );
-        assert_eq!(rel_in_project("/src/A", "/中文/Main.axaml"), "/Main.axaml");
-    }
 
     #[test]
     fn numeric_settings_use_defaults_and_clamp_to_supported_ranges() {
@@ -4596,66 +3677,6 @@ mod tests {
     }
 
     #[test]
-    fn resolves_nearest_csproj_in_large_windows_workspace() {
-        use openidea_plugin::mock::MockHost;
-        let host = MockHost::install();
-        let root = "E:/workspace/示例";
-        host.set_project_root(Some(root));
-        host.add_file("Workspace.csproj", "<Project />");
-        for number in 0..510 {
-            host.add_file(&format!("A{number:03}/Other.csproj"), "<Project />");
-        }
-        host.add_file("Z模块/桌面/Shell.App.csproj", "<Project />");
-        host.add_file("Z模块/桌面/Views/Child/Child.csproj", "<Project />");
-        let project = host.invocation().project().unwrap();
-        let path = r"e:/workspace/示例/Z模块/桌面/Views\ArchiveAddView.axaml";
-        assert_eq!(find_csproj(&project, path).unwrap(), "E:/workspace/示例/Z模块/桌面/Shell.App.csproj");
-        assert!(find_csproj(&project, "E:/workspace/示例-other/Main.axaml").is_err());
-    }
-
-    #[test]
-    fn prefers_project_named_after_its_folder_and_rejects_ambiguous_siblings() {
-        use openidea_plugin::mock::MockHost;
-        let host = MockHost::install();
-        host.add_file("Module/Alpha.csproj", "<Project />");
-        host.add_file("Module/Beta.csproj", "<Project />");
-        let project = host.invocation().project().unwrap();
-        let path = "/project/Module/Views/Main.axaml";
-        assert!(find_csproj(&project, path).unwrap_err().to_string().contains("Multiple .csproj"));
-        host.add_file("Module/Module.csproj", "<Project />");
-        assert_eq!(find_csproj(&project, path).unwrap(), "/project/Module/Module.csproj");
-    }
-
-    #[test]
-    fn parses_msbuild_properties() {
-        let json = r#"{
-          "Properties": {
-            "TargetPath": "D:\\src\\App\\bin\\Debug\\net11.0\\App.dll",
-            "AvaloniaPreviewerNetCoreToolPath": "D:\\nuget\\avalonia\\12.2.2\\tools\\net8.0\\designer\\Avalonia.Designer.HostApp.dll",
-            "OutputType": "WinExe"
-          }
-        }"#;
-        let info = parse_props(json, r"D:\src\App\App.csproj").expect("properties");
-        assert!(info.target_path.ends_with("App.dll"));
-        assert!(info.host_app.ends_with("Avalonia.Designer.HostApp.dll"));
-        assert!(info.executable);
-    }
-
-    #[test]
-    fn recognizes_desktop_startup_project_for_referenced_library() {
-        use openidea_plugin::mock::MockHost;
-        let host = MockHost::install();
-        let invocation = host.invocation();
-        let project = invocation.project().unwrap();
-        let library = "/project/Library/Views.csproj";
-        let startup = "/project/Sample/Desktop.csproj";
-        host.add_file(library, "<Project />");
-        host.add_file(startup, r#"<Project><PropertyGroup><OutputType>WinExe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include='..\Library\Views.csproj' /></ItemGroup></Project>"#);
-        host.add_file("/project/Other/Other.csproj", r#"<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include="../Library/Other.csproj" /></ItemGroup></Project>"#);
-        assert_eq!(preview_startup_project(&project, library).unwrap(), startup);
-    }
-
-    #[test]
     fn relay_command_names_follow_source_generator_rules() {
         assert_eq!(
             generated_command_names("GreetUser", false, false),
@@ -4731,60 +3752,6 @@ public partial class MainViewModel : ObservableObject
                 .iter()
                 .any(|d| d.code.as_deref() == Some("AVMVVM003"))
         );
-    }
-
-    #[test]
-    fn parses_project_view_command_paths() {
-        assert_eq!(command_path(Some(r"/p/Views")), Some("/p/Views".into()));
-        assert_eq!(
-            command_path(Some(
-                r#"{"path":"/p/Views/UserControl1.axaml","paths":["/p/Views/UserControl1.axaml"]}"#
-            )),
-            Some("/p/Views/UserControl1.axaml".into())
-        );
-        assert_eq!(
-            command_path(Some(r#"{"paths":["/p/Views","/p/Other"]}"#)),
-            Some("/p/Views".into())
-        );
-        assert_eq!(command_path(Some(r#""/p/Views""#)), Some("/p/Views".into()));
-        assert_eq!(
-            command_path(Some(r#"["/p/Views"]"#)),
-            Some("/p/Views".into())
-        );
-    }
-
-    #[test]
-    fn infers_namespace_segments() {
-        assert_eq!(
-            extract_root_namespace(
-                "<Project>\n  <RootNamespace>My.App</RootNamespace>\n</Project>"
-            ),
-            Some("My.App".into())
-        );
-        assert_eq!(
-            extract_root_namespace(
-                "<Project>\n  <RootNamespace>\n    My.App\n  </RootNamespace>\n</Project>"
-            ),
-            Some("My.App".into())
-        );
-        assert_eq!(
-            expand_root_namespace("$(MSBuildProjectName).Views", "Demo"),
-            "Demo.Views"
-        );
-        assert_eq!(sanitize_namespace_segment("View Models"), "View_Models");
-        assert_eq!(sanitize_namespace_segment("2d"), "_2d");
-        assert_eq!(sanitize_namespace_segment("视图"), "视图");
-        assert_eq!(
-            relative_dir(r"D:\src\App", r"D:\src\App\Views\Shared"),
-            "Views/Shared"
-        );
-        assert_eq!(relative_dir("D:/src/App", "D:/src/App"), "");
-        assert_eq!(relative_dir("D:/src/App", "D:/src/App2/Views"), "");
-        assert_eq!(relative_dir("D:/src/App", "d:/SRC/app/Views"), "Views");
-        assert!(validate_class_name("LoginView").is_ok());
-        assert!(validate_class_name("登录视图").is_ok());
-        assert!(validate_class_name("1Login").is_err());
-        assert!(validate_class_name("Login-View").is_err());
     }
 
     #[test]
@@ -5348,18 +4315,6 @@ namespace Avalonia.Controls
     }
 
     #[test]
-    fn compares_paths_across_separator_styles_and_case() {
-        assert!(same_path(
-            r"D:\src\App\Views\Main.axaml",
-            "d:/src/app/views/main.axaml"
-        ));
-        assert!(!same_path(
-            "D:/src/App/Views/A.axaml",
-            "D:/src/App/Views/B.axaml"
-        ));
-    }
-
-    #[test]
     fn forwards_only_known_input_fields() {
         let message = json!({
             "op": "input",
@@ -5666,20 +4621,5 @@ namespace Avalonia.Controls
         let close = text.rfind("StackPanel").expect("closing tag") + 3;
         let (start, _end, word) = xaml_word_at(text, close).expect("word");
         assert!(decompiled_xaml_target(text, start, &word).is_none());
-    }
-
-    #[test]
-    fn creates_paired_axaml_and_code_behind() {
-        let (axaml, cs) = paired_file_contents("UserControl", "LoginView", "My.App.Views");
-        assert!(axaml.contains("x:Class=\"My.App.Views.LoginView\""));
-        assert!(axaml.contains("<UserControl"));
-        assert!(cs.contains("namespace My.App.Views"));
-        assert!(cs.contains("public partial class LoginView : UserControl"));
-        assert!(cs.contains("InitializeComponent();"));
-
-        let (window_axaml, window_cs) = paired_file_contents("Window", "MainWindow", "My.App");
-        assert!(window_axaml.contains("<Window"));
-        assert!(window_axaml.contains("Width=\"800\" Height=\"450\""));
-        assert!(window_cs.contains("public partial class MainWindow : Window"));
     }
 }
