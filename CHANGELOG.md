@@ -6,6 +6,11 @@ All notable changes to **Avalonia UI for OpenIDEA** (`kingxf.avalonia`).
 
 ---
 
+## v0.1.30 — Launchable project selection / 可启动项目选择框
+
+- Workspaces with several launchable (.NET Exe/WinExe) projects now offer a selection box for the preview startup project: `avalonia.xplat` solutions mix a shared library holding the `.axaml` files with Desktop, Browser, Android and iOS heads, and only the Desktop head can feed the windowless designer preview. The choice is remembered per workspace; when exactly one Desktop candidate exists among the relevant projects it is auto-selected silently. The live preview starts only from a Desktop-type project — selecting a Browser/Android/iOS head shows an explanatory hint in the preview pane, and **Retry** re-opens the selection. New command **Avalonia: Select Preview Project…** re-opens the choice.
+- 工作区存在多个可启动项目（.NET Exe/WinExe）时，插件会弹出可启动项目选择框挑选预览启动项目：`avalonia.xplat` 解决方案把 `.axaml` 文件放在共享类库里，由 Desktop、Browser、Android、iOS 头项目共同引用，只有 Desktop 头项目能驱动无窗口设计器预览。选择结果按工作区记住；相关项目中恰好只有一个 Desktop 候选时静默自动选中。实时预览只从 Desktop 类型项目启动——选择 Browser/Android/iOS 头项目时，预览面板会显示说明提示，点击 **Retry**（重试）可重新打开选择框。新命令 **Avalonia: Select Preview Project…**（**Avalonia：选择预览项目…**）可随时重新打开选择。
+
 ## v0.1.29 — 2026-12-24 — AXAML editor performance / AXAML 编辑性能
 
 - Enum and boolean suggestions are scoped to quoted values. Idle previews poll less often. Ordinary AXAML completion and diagnostics avoid starting a ViewModel scan.
