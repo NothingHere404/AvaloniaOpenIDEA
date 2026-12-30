@@ -18,7 +18,7 @@ use crate::{
     AxamlAttributeDefinition, Main, attribute_value_at, axaml_attribute_definition, axaml_stem,
     base_name, chinese_ui, ensure_tool_files, find_csharp_member, find_csproj, is_cs_ident_char,
     join, location_from_pos, norm, parent_dir, same_path, simple_type_name, tail,
-    type_declaration, utf16_len, xaml_data_type, xaml_word_at,
+    type_declaration, utf16_len, xaml_data_type, xaml_word_at, xml_tag_text,
 };
 
 /// The ICSharpCode.Decompiler-based helper used for "Go to Decompiled Source".
@@ -409,14 +409,6 @@ fn decompiled_xaml_target(
             member: token.to_string(),
         },
     ))
-}
-
-pub(super) fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&format!("</{tag}>"))? + start;
-    let value = xml[start..end].trim();
-    (!value.is_empty()).then(|| value.to_string())
 }
 
 impl Main {
@@ -1051,7 +1043,7 @@ mod tests {
     use super::*;
     use openidea_plugin::providers::Providers;
     use crate::tests::host_project;
-    use crate::{apply_case_insensitive_completion, scan_mvvm};
+    use crate::{completion::apply_case_insensitive_completion, scan_mvvm};
     use serde_json::json;
 
     #[test]

@@ -6,10 +6,8 @@ use openidea_plugin::providers::Document as EditorDocument;
 use openidea_plugin::text;
 use openidea_plugin::{Invocation, Position, Project, Range};
 
-use crate::{
-    Main, axaml_stem, base_name, is_viewmodel_candidate, norm, setting_integer, simple_type_name,
-    xaml_data_type,
-};
+use crate::completion::{simple_type_name, xaml_data_type};
+use crate::{Main, axaml_stem, base_name, is_viewmodel_candidate, norm, setting_integer};
 
 // ---------------------------------------------------------------------------
 // Lightweight CommunityToolkit.Mvvm editor assistance
