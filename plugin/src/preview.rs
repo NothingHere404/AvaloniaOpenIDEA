@@ -446,8 +446,9 @@ impl Main {
             candidates.insert(0, LaunchableProject { csproj: csproj.to_string(), kind: ProjectKind::Desktop });
         }
         // A single launchable project in scope — today's silent behaviour,
-        // including a plain app workspace and one library head.
-        if candidates.len() == 1 && candidates[0].kind == ProjectKind::Desktop {
+        // including a plain app workspace and one library head. The
+        // Desktop-only gate below explains a single non-Desktop head.
+        if candidates.len() == 1 {
             return Ok(candidates.pop().unwrap());
         }
         if candidates.is_empty() {
@@ -456,6 +457,13 @@ impl Main {
                 base_name(csproj)
             ))));
         }
+        // Desktop entries first in the selection box, ties by path.
+        candidates.sort_by(|a, b| {
+            let desktop = |candidate: &LaunchableProject| matches!(candidate.kind, ProjectKind::Desktop);
+            desktop(b)
+                .cmp(&desktop(a))
+                .then_with(|| a.csproj.to_ascii_lowercase().cmp(&b.csproj.to_ascii_lowercase()))
+        });
         let storage_key = preview_choice_storage_key(&project_key(project));
         // The remembered choice, while the workspace still offers that project.
         if let Ok(Some(saved)) = host::storage::get(&storage_key)
