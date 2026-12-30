@@ -1,6 +1,7 @@
-//! Live preview session subsystem, split out of `lib.rs` with no behaviour
-//! change: bridge process management, previewer sessions, the preview pane's
-//! message handling and the scheduling around typing.
+//! Live preview session subsystem: bridge process management, previewer
+//! sessions, the preview pane's message handling, the scheduling around
+//! typing, and the launchable-project selection that decides which project
+//! the preview renders from (Desktop heads only).
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -8,13 +9,14 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use openidea_plugin::host::{self, Child, Command};
-use openidea_plugin::{Error, FileKind, FileStat, Invocation, LogLevel, Project, Severity};
+use openidea_plugin::{Error, FileKind, FileStat, Invocation, LogLevel, PickItem, Project, Severity};
 use serde_json::{Value, json};
 
 use crate::{
-    BuildInfo, Main, axaml_diagnostics, base_name, build_info, chinese_ui, ensure_tool_files,
-    find_csproj, is_axaml, join, norm, parent_dir, preview_path_key, preview_startup_project,
-    project_key, rel_in_project, same_path, setting_integer, tail,
+    BuildInfo, LaunchableProject, Main, ProjectKind, axaml_diagnostics, base_name, build_info,
+    chinese_ui, ensure_tool_files, find_csproj, is_axaml, join, launchable_projects, norm,
+    parent_dir, preview_path_key, project_key, rel_in_project, same_path, setting_integer,
+    startup_candidates, tail,
 };
 
 pub(super) const PREVIEW_EDITOR_ID: &str = "preview";
@@ -25,6 +27,44 @@ const PREVIEW_XAML_DEBOUNCE_SETTING: &str = "preview.xamlDebounceMs";
 const PREVIEW_OUTPUT_CHECK_INTERVAL_SETTING: &str = "preview.outputCheckIntervalMs";
 const PREVIEW_IDLE_TIMEOUT_SETTING: &str = "preview.idleTimeoutSeconds";
 const PREVIEW_RENDER_TIMEOUT_SETTING: &str = "preview.renderTimeoutSeconds";
+
+/// Storage key prefix of the launchable project remembered for a workspace.
+/// Host storage is plugin-global, so the project key is part of the name.
+const PREVIEW_CHOICE_SETTING: &str = "preview.startupProject";
+
+fn preview_choice_storage_key(project_key: &str) -> String {
+    format!("{PREVIEW_CHOICE_SETTING}/{}", project_key.trim_start_matches('/'))
+}
+
+/// Why the preview target could not be resolved this round.
+#[derive(Debug)]
+enum PreviewErr {
+    /// The user dismissed the selection box: no preview this round and no
+    /// error latch; the next poll asks again.
+    Cancelled,
+    /// A non-Desktop launchable project was resolved: the pane explains it
+    /// with a latched failure (stage "project") whose Retry re-opens the
+    /// selection box.
+    NotDesktop(String),
+    /// A hard failure, latched with stage "start".
+    Failed(Error),
+}
+
+impl From<Error> for PreviewErr {
+    fn from(error: Error) -> Self {
+        PreviewErr::Failed(error)
+    }
+}
+
+/// The project name shown in messages: the .csproj file name without its
+/// extension.
+fn project_stem(csproj: &str) -> String {
+    let name = base_name(csproj);
+    name.rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(name)
+        .to_string()
+}
 
 /// The .NET bridge, compiled ahead of time and embedded into the Wasm component.
 /// On first use it is written to the plugin's private directory and run with `dotnet`.
@@ -225,6 +265,24 @@ fn previewer_exited_message(code: i64, stderr: &str) -> String {
     message
 }
 
+/// The pane message latched when the resolved startup project is not a
+/// Desktop head (stage "project").
+fn not_desktop_message(name: &str, kind: ProjectKind) -> String {
+    if chinese_ui() {
+        format!("预览需要 Desktop 类型的可启动项目 — {name} 是 {}。请选择 Desktop 项目。", kind.label())
+    } else {
+        format!("Preview renders from a Desktop launchable project — {name} is {}. Choose a Desktop project.", kind.label())
+    }
+}
+
+/// The project-relative .csproj path shown as a selection-box description.
+fn candidate_description(project: &Project, csproj: &str) -> String {
+    match project.root() {
+        Ok(root) => rel_in_project(&root, csproj).trim_start_matches('/').to_string(),
+        Err(_) => csproj.to_string(),
+    }
+}
+
 /// The plugin's private directory is created by the host, but `write_bytes`
 /// cannot create intermediate directories. Keep the bridge files directly in
 /// it instead of a `bridge/` subfolder.
@@ -355,27 +413,108 @@ impl Main {
         Ok(())
     }
 
-    fn preview_project(&mut self, project: &Project, path: &str) -> Result<String, Error> {
+    fn preview_project(&mut self, project: &Project, path: &str) -> Result<String, PreviewErr> {
         let path_key = preview_path_key(path);
         if let Some(csproj) = self.preview_projects.get(&path_key) {
             return Ok(csproj.clone());
         }
-        let csproj = find_csproj(project, path)?;
+        let csproj = find_csproj(project, path).map_err(PreviewErr::Failed)?;
         self.preview_projects.insert(path_key, csproj.clone());
         Ok(csproj)
     }
 
-    fn preview_target(&mut self, project: &Project, csproj: &str) -> Result<PreviewTarget, Error> {
+    /// Resolves which launchable project feeds the preview of `csproj`'s XAML:
+    /// the startup project remembered for the workspace while the workspace
+    /// still offers it, otherwise the single Desktop candidate when there is
+    /// exactly one, otherwise the selection box (`host::pick`) listing every
+    /// candidate. The answer is remembered per workspace.
+    fn preview_startup_choice(
+        &mut self,
+        project: &Project,
+        csproj: &str,
+        info: &BuildInfo,
+    ) -> Result<LaunchableProject, PreviewErr> {
+        let mut candidates: Vec<LaunchableProject> = if info.executable {
+            launchable_projects(project)?
+        } else {
+            startup_candidates(project, csproj)?
+        };
+        // The previewed project counts as launchable when the MSBuild
+        // evaluation says so, even when its OutputType lives in an imported
+        // props file the .csproj XML does not show.
+        if info.executable && !candidates.iter().any(|c| same_path(&c.csproj, csproj)) {
+            candidates.insert(0, LaunchableProject { csproj: csproj.to_string(), kind: ProjectKind::Desktop });
+        }
+        // A single launchable project in scope — today's silent behaviour,
+        // including a plain app workspace and one library head. The
+        // Desktop-only gate below explains a single non-Desktop head.
+        if candidates.len() == 1 {
+            return Ok(candidates.pop().unwrap());
+        }
+        if candidates.is_empty() {
+            return Err(PreviewErr::Failed(Error::Failed(format!(
+                "{} is a class library. Open a workspace containing an Avalonia desktop executable that directly references it, then click Retry.",
+                base_name(csproj)
+            ))));
+        }
+        // Desktop entries first in the selection box, ties by path.
+        candidates.sort_by(|a, b| {
+            let desktop = |candidate: &LaunchableProject| matches!(candidate.kind, ProjectKind::Desktop);
+            desktop(b)
+                .cmp(&desktop(a))
+                .then_with(|| a.csproj.to_ascii_lowercase().cmp(&b.csproj.to_ascii_lowercase()))
+        });
+        let storage_key = preview_choice_storage_key(&project_key(project));
+        // The remembered choice, while the workspace still offers that project.
+        if let Ok(Some(saved)) = host::storage::get(&storage_key)
+            && let Some(found) = candidates.iter().find(|candidate| same_path(&candidate.csproj, &saved))
+        {
+            return Ok(found.clone());
+        }
+        // Exactly one Desktop candidate: select it silently and remember it.
+        let mut desktops = candidates.iter().filter(|candidate| candidate.kind == ProjectKind::Desktop);
+        if let Some(desktop) = desktops.next().filter(|_| desktops.next().is_none()) {
+            let _ = host::storage::set(&storage_key, &desktop.csproj);
+            return Ok(desktop.clone());
+        }
+        // The selection box: every candidate as "<project> — <kind>", Desktop
+        // entries first, with the project-relative .csproj path as the
+        // description. Cancelling leaves the round without a preview.
+        let items: Vec<PickItem> = candidates
+            .iter()
+            .map(|candidate| {
+                PickItem::new(&candidate.csproj, &format!("{} — {}", project_stem(&candidate.csproj), candidate.kind.label()))
+                    .description(&candidate_description(project, &candidate.csproj))
+            })
+            .collect();
+        let title = if chinese_ui() { "选择预览启动项目" } else { "Choose the preview startup project" };
+        let chosen = host::pick(title, &items)?.ok_or(PreviewErr::Cancelled)?;
+        let _ = host::storage::set(&storage_key, &chosen);
+        candidates
+            .into_iter()
+            .find(|candidate| same_path(&candidate.csproj, &chosen))
+            .ok_or_else(|| {
+                PreviewErr::Failed(Error::Failed(format!("{chosen} is no longer a launchable project of this workspace.")))
+            })
+    }
+
+    fn preview_target(&mut self, project: &Project, csproj: &str) -> Result<PreviewTarget, PreviewErr> {
         if let Some(target) = self.preview_targets.get(csproj) {
             return Ok(target.clone());
         }
         let info = self.preview_build(project, csproj)?;
-        let startup_project = if info.executable { csproj.to_string() } else { preview_startup_project(project, csproj)? };
-        let startup = self.preview_build(project, &startup_project)?;
+        let chosen = self.preview_startup_choice(project, csproj, &info)?;
+        // Only a Desktop head can feed the windowless designer preview; the
+        // pane explains any other choice with a latched failure (stage
+        // "project") whose Retry re-opens the selection box.
+        if chosen.kind != ProjectKind::Desktop {
+            return Err(PreviewErr::NotDesktop(not_desktop_message(&project_stem(&chosen.csproj), chosen.kind)));
+        }
+        let startup = self.preview_build(project, &chosen.csproj)?;
         let target = PreviewTarget {
             xaml_assembly: join(parent_dir(&startup.target_path), base_name(&info.target_path)),
             startup,
-            startup_project,
+            startup_project: chosen.csproj,
         };
         self.preview_targets.insert(csproj.to_string(), target.clone());
         Ok(target)
@@ -388,6 +527,24 @@ impl Main {
         let info = build_info(project, csproj)?;
         self.builds.insert(csproj.to_string(), info.clone());
         Ok(info)
+    }
+
+    /// "Avalonia: Select Preview Project…": forgets the startup project
+    /// remembered for the workspace, evicts the preview caches of `path`, and
+    /// re-runs the preview resolution so the selection box opens again.
+    pub(super) fn select_preview_project(&mut self, ctx: &Invocation, project: &Project, path: &str) {
+        let key = project_key(project);
+        let _ = host::storage::delete(&preview_choice_storage_key(&key));
+        let path_key = preview_path_key(path);
+        if let Some(csproj) = self.preview_projects.remove(&path_key) {
+            self.builds.remove(&csproj);
+            if let Some(target) = self.preview_targets.remove(&csproj) {
+                self.builds.remove(&target.startup_project);
+            }
+        }
+        self.windows.entry(key.clone()).or_default().preview_failures.remove(&path_key);
+        self.stop_session(&key);
+        self.poll_preview(ctx, &key, project, path, &PreviewPage(PREVIEW_EDITOR_ID));
     }
 
     pub(super) fn on_active_editor(&mut self, project: &Project, path: &str) {
@@ -460,8 +617,19 @@ impl Main {
         let path_key = preview_path_key(path);
         let window = self.windows.entry(key.to_string()).or_default();
         let failure = window.preview_failures.remove(&path_key);
-        let failed_xaml = failure.as_ref().is_some_and(|error| error["stage"] == "xaml");
-        if failure.as_ref().is_some_and(|error| error["stage"] == "start") {
+        let stage = failure
+            .as_ref()
+            .and_then(|error| error.get("stage"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let failed_xaml = stage == "xaml";
+        if stage == "start" || stage == "project" {
+            if stage == "project" {
+                // Retry after a non-Desktop choice re-opens the selection
+                // box: forget the startup project remembered for the
+                // workspace and re-evaluate the preview caches.
+                let _ = host::storage::delete(&preview_choice_storage_key(key));
+            }
             if let Some(csproj) = self.preview_projects.remove(&path_key) {
                 self.builds.remove(&csproj);
                 if let Some(target) = self.preview_targets.remove(&csproj) {
@@ -474,7 +642,7 @@ impl Main {
         }
     }
 
-    fn prepare_preview(&mut self, key: &str, project: &Project, path: &str, page: &PreviewPage) -> Result<bool, Error> {
+    fn prepare_preview(&mut self, key: &str, project: &Project, path: &str, page: &PreviewPage) -> Result<bool, PreviewErr> {
         let csproj = self.preview_project(project, path)?;
         let mut target = self.preview_target(project, &csproj)?;
         if self.sessions.get(key).is_some_and(|session| !same_path(&session.csproj, &csproj)) {
@@ -504,11 +672,11 @@ impl Main {
             self.builds.remove(&target.startup_project);
             target = self.preview_target(project, &csproj)?;
             if target.startup.host_app.is_empty() {
-                return Err(Error::Failed(format!("{} does not provide the Avalonia designer host. Check the Avalonia package reference and restore the startup project.", base_name(&target.startup_project))));
+                return Err(PreviewErr::Failed(Error::Failed(format!("{} does not provide the Avalonia designer host. Check the Avalonia package reference and restore the startup project.", base_name(&target.startup_project)))));
             }
         }
         page.post(json!({ "op": "status", "text": "Starting preview from compiled output…", "zh": "正在使用构建产物启动预览…" }));
-        self.start_session(project, key, path, &csproj, &target, outputs)?;
+        self.start_session(project, key, path, &csproj, &target, outputs).map_err(PreviewErr::Failed)?;
         Ok(true)
     }
 
@@ -517,7 +685,13 @@ impl Main {
         match self.prepare_preview(key, project, path, page) {
             Ok(true) => {}
             Ok(false) => return,
-            Err(error) => {
+            // The selection box was dismissed: wait for the next poll.
+            Err(PreviewErr::Cancelled) => return,
+            Err(PreviewErr::NotDesktop(message)) => {
+                self.fail_preview(key, path, json!({ "op": "failed", "stage": "project", "message": message }));
+                return;
+            }
+            Err(PreviewErr::Failed(error)) => {
                 self.fail_preview(key, path, json!({ "op": "failed", "stage": "start", "message": error.to_string() }));
                 return;
             }
@@ -883,6 +1057,8 @@ fn forward_input_message(message: &Value) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openidea_plugin::ProcessOutput;
+    use openidea_plugin::mock::MockHost;
     use openidea_plugin::diagnostics::DiagnosticsProvider;
     use openidea_plugin::providers::Document as EditorDocument;
     use openidea_plugin::text;
@@ -1223,5 +1399,280 @@ mod tests {
         main.handle(PREVIEW_EDITOR_ID, hello(), &host.invocation()).unwrap();
         assert_eq!(host.view_messages().len(), count);
         assert!(host.process_runs().is_empty());
+    }
+
+    // -----------------------------------------------------------------
+    // Launchable-project selection box (Desktop-only preview gate)
+    // -----------------------------------------------------------------
+
+    /// An `avalonia.xplat`-style mock workspace: a shared library plus one
+    /// head per `(directory, runtime-identifier)` pair. Every head directly
+    /// references the library, so all of them are startup candidates.
+    fn add_library_and_heads(host: &MockHost, heads: &[(&str, Option<&str>)]) {
+        host.add_file(
+            "/project/Shared/Views.csproj",
+            "<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>",
+        );
+        for (dir, rid) in heads {
+            let rid_group = rid.map(|rid| format!("<RuntimeIdentifier>{rid}</RuntimeIdentifier>")).unwrap_or_default();
+            host.add_file(
+                &format!("/project/{dir}/{dir}.csproj"),
+                &format!(r#"<Project><PropertyGroup><OutputType>Exe</OutputType>{rid_group}</PropertyGroup><ItemGroup><ProjectReference Include="../Shared/Views.csproj" /></ItemGroup></Project>"#),
+            );
+        }
+    }
+
+    /// Property-only MSBuild evaluation for the mock workspace: the library
+    /// is not executable and every head reports its own TargetPath.
+    fn mock_xplat_msbuild(host: &MockHost) {
+        host.on_process("dotnet", |args, _| {
+            assert_eq!(args[0], "msbuild");
+            let csproj = args.get(1).map(String::as_str).unwrap_or("");
+            let name = base_name(csproj).trim_end_matches(".csproj");
+            let target_path = format!("{}/bin/Debug/net10.0/{name}.dll", parent_dir(csproj));
+            let executable = !same_path(csproj, "/project/Shared/Views.csproj");
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: json!({ "Properties": {
+                    "TargetPath": target_path,
+                    "AvaloniaPreviewerNetCoreToolPath": "/packages/Avalonia.Designer.HostApp.dll",
+                    "OutputType": if executable { "Exe" } else { "Library" },
+                }})
+                .to_string(),
+                stderr: String::new(),
+            })
+        });
+    }
+
+    /// Built outputs of one head plus the library assembly beside them, so a
+    /// previewer session can start from that head.
+    fn add_head_outputs(host: &MockHost, dir: &str) {
+        for name in [
+            format!("{dir}.dll"),
+            format!("{dir}.runtimeconfig.json"),
+            format!("{dir}.deps.json"),
+            "Views.dll".to_string(),
+        ] {
+            host.add_file(&format!("/project/{dir}/bin/Debug/net10.0/{name}"), "built");
+        }
+    }
+
+    const SHARED_LIBRARY: &str = "/project/Shared/Views.csproj";
+    const SHARED_AXAML: &str = "/project/Shared/Views/Example.axaml";
+
+    #[test]
+    fn single_desktop_head_is_auto_selected_and_remembered() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:dotnet", "storage"]);
+        host.set_project_root(Some("/project"));
+        add_library_and_heads(&host, &[("Desktop", None), ("Browser", Some("browser-wasm"))]);
+        mock_xplat_msbuild(&host);
+        let invocation = host.invocation();
+        let project = invocation.project().unwrap();
+        let mut main = Main::default();
+        let target = main
+            .preview_target(&project, SHARED_LIBRARY)
+            .expect("the single Desktop head is selected silently");
+        assert_eq!(target.startup_project, "/project/Desktop/Desktop.csproj");
+        assert!(target.xaml_assembly.ends_with("/Desktop/bin/Debug/net10.0/Views.dll"));
+        assert!(host.pick_calls().is_empty(), "one Desktop candidate never opens the box");
+        assert_eq!(
+            host.storage().get("preview.startupProject/project").map(String::as_str),
+            Some("/project/Desktop/Desktop.csproj"),
+            "the silent choice is remembered per workspace"
+        );
+    }
+
+    #[test]
+    fn selection_box_lists_every_candidate_desktop_first() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:dotnet", "storage"]);
+        host.set_project_root(Some("/project"));
+        add_library_and_heads(&host, &[("Desktop", None), ("Desktop2", None), ("Browser", Some("browser-wasm"))]);
+        mock_xplat_msbuild(&host);
+        host.answer_next_prompt(Some(&["/project/Desktop2/Desktop2.csproj"]));
+        let invocation = host.invocation();
+        let project = invocation.project().unwrap();
+        let mut main = Main::default();
+        let target = main.preview_target(&project, SHARED_LIBRARY).unwrap();
+        assert_eq!(target.startup_project, "/project/Desktop2/Desktop2.csproj");
+        let calls = host.pick_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].labels,
+            vec!["Desktop — Desktop", "Desktop2 — Desktop", "Browser — Browser"],
+            "every candidate is offered as <project> — <kind>, Desktop entries first"
+        );
+        assert_eq!(
+            calls[0].descriptions,
+            vec![
+                Some("Desktop/Desktop.csproj".into()),
+                Some("Desktop2/Desktop2.csproj".into()),
+                Some("Browser/Browser.csproj".into()),
+            ],
+            "the description is the project-relative .csproj path"
+        );
+        assert_eq!(
+            host.storage().get("preview.startupProject/project").map(String::as_str),
+            Some("/project/Desktop2/Desktop2.csproj"),
+            "the picked project is remembered"
+        );
+    }
+
+    #[test]
+    fn non_desktop_choice_latches_and_retry_reopens_the_box() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:dotnet", "storage"]);
+        host.set_project_root(Some("/project"));
+        add_library_and_heads(&host, &[("Desktop", None), ("Desktop2", None), ("Browser", Some("browser-wasm"))]);
+        mock_xplat_msbuild(&host);
+        host.open_editor(SHARED_AXAML, "axaml", "<Window/>", &[]);
+        host.answer_next_prompt(Some(&["/project/Browser/Browser.csproj"]));
+        let invocation = host.invocation();
+        let project = invocation.project().unwrap();
+        let key = project_key(&project);
+        let mut main = Main::default();
+        let page = PreviewPage("test");
+        main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
+        assert!(main.sessions.is_empty(), "no previewer bridge starts for a non-Desktop head");
+        assert_eq!(host.process_runs().len(), 1, "only the library's MSBuild evaluation ran");
+        let failure = main.preview_failure(&key, SHARED_AXAML).expect("the choice latches a failure").clone();
+        assert_eq!(failure["stage"], "project");
+        let message = failure["message"].as_str().unwrap();
+        assert!(message.contains("Browser is Browser"), "{message}");
+        assert!(message.contains("Choose a Desktop project"), "{message}");
+
+        main.reset_preview(&key, SHARED_AXAML);
+        assert!(main.preview_failure(&key, SHARED_AXAML).is_none());
+        assert!(
+            !host.storage().contains_key("preview.startupProject/project"),
+            "Retry forgets the remembered choice so the box shows again"
+        );
+        add_head_outputs(&host, "Desktop");
+        host.answer_next_prompt(Some(&["/project/Desktop/Desktop.csproj"]));
+        main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
+        assert_eq!(host.pick_calls().len(), 2, "Retry re-opens the selection box");
+        assert!(main.sessions.contains_key(&key));
+        assert_eq!(
+            main.preview_targets[SHARED_LIBRARY].startup_project,
+            "/project/Desktop/Desktop.csproj"
+        );
+    }
+
+    #[test]
+    fn remembered_choice_is_reused_without_asking_and_retry_falls_back() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:dotnet", "storage"]);
+        host.set_project_root(Some("/project"));
+        add_library_and_heads(&host, &[("Desktop", None), ("Browser", Some("browser-wasm"))]);
+        mock_xplat_msbuild(&host);
+        host.open_editor(SHARED_AXAML, "axaml", "<Window/>", &[]);
+        host::storage::set("preview.startupProject/project", "/project/Browser/Browser.csproj").unwrap();
+        let invocation = host.invocation();
+        let project = invocation.project().unwrap();
+        let key = project_key(&project);
+        let mut main = Main::default();
+        let page = PreviewPage("test");
+        main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
+        assert!(host.pick_calls().is_empty(), "a remembered launchable choice is reused without the box");
+        assert_eq!(main.preview_failure(&key, SHARED_AXAML).unwrap()["stage"], "project");
+        assert!(main.sessions.is_empty(), "the remembered non-Desktop head never starts a bridge");
+
+        main.reset_preview(&key, SHARED_AXAML);
+        add_head_outputs(&host, "Desktop");
+        main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
+        assert!(host.pick_calls().is_empty(), "after Retry the single Desktop head is selected silently");
+        assert!(main.sessions.contains_key(&key));
+        assert_eq!(main.preview_targets[SHARED_LIBRARY].startup_project, "/project/Desktop/Desktop.csproj");
+    }
+
+    #[test]
+    fn dismissing_the_selection_box_reasks_on_the_next_poll() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:dotnet", "storage"]);
+        host.set_project_root(Some("/project"));
+        add_library_and_heads(&host, &[("Desktop", None), ("Desktop2", None), ("Browser", Some("browser-wasm"))]);
+        mock_xplat_msbuild(&host);
+        let invocation = host.invocation();
+        let project = invocation.project().unwrap();
+        let key = project_key(&project);
+        let mut main = Main::default();
+        let page = PreviewPage("test");
+        // No scripted answer: the mock dismisses the box.
+        main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
+        assert_eq!(host.pick_calls().len(), 1);
+        assert!(main.preview_failure(&key, SHARED_AXAML).is_none(), "cancelling latches no failure");
+        assert!(main.sessions.is_empty());
+        assert!(!host.storage().contains_key("preview.startupProject/project"));
+        main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
+        assert_eq!(host.pick_calls().len(), 2, "the next poll asks again");
+    }
+
+    #[test]
+    fn single_executable_workspace_preview_is_unchanged() {
+        use openidea_plugin::{ProcessOutput, mock::MockHost};
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:dotnet", "storage"]);
+        host.set_project_root(Some("/project"));
+        host.add_file(
+            "/project/App/App.csproj",
+            "<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>",
+        );
+        host.on_process("dotnet", |args, _| {
+            assert_eq!(args[0], "msbuild");
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: json!({ "Properties": {
+                    "TargetPath": "/project/App/bin/Debug/net10.0/App.dll",
+                    "AvaloniaPreviewerNetCoreToolPath": "/packages/Host.dll",
+                    "OutputType": "Exe",
+                }})
+                .to_string(),
+                stderr: String::new(),
+            })
+        });
+        let invocation = host.invocation();
+        let project = invocation.project().unwrap();
+        let mut main = Main::default();
+        let target = main.preview_target(&project, "/project/App/App.csproj").unwrap();
+        assert_eq!(target.startup_project, "/project/App/App.csproj");
+        assert!(host.pick_calls().is_empty());
+        assert!(host.storage().is_empty(), "a single-project workspace remembers nothing");
+    }
+
+    #[test]
+    fn select_preview_project_command_reopens_the_box_and_evicts_caches() {
+        use openidea_plugin::{Plugin, mock::MockHost};
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:dotnet", "storage"]);
+        host.set_project_root(Some("/project"));
+        add_library_and_heads(&host, &[("Desktop", None), ("Desktop2", None), ("Browser", Some("browser-wasm"))]);
+        mock_xplat_msbuild(&host);
+        host.open_editor(SHARED_AXAML, "axaml", "<Window/>", &[]);
+        host::storage::set("preview.startupProject/project", "/project/Desktop/Desktop.csproj").unwrap();
+        add_head_outputs(&host, "Desktop");
+        let invocation = host.invocation();
+        let project = invocation.project().unwrap();
+        let key = project_key(&project);
+        let mut main = Main::default();
+        let page = PreviewPage("test");
+        main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
+        assert!(main.sessions.contains_key(&key));
+        assert!(host.pick_calls().is_empty(), "the remembered Desktop head starts the preview silently");
+
+        host.answer_next_prompt(Some(&["/project/Desktop2/Desktop2.csproj"]));
+        add_head_outputs(&host, "Desktop2");
+        main.run_command("select-preview-project", &invocation, None).unwrap();
+        let calls = host.pick_calls();
+        assert_eq!(calls.len(), 1, "the command re-opens the selection box");
+        assert_eq!(calls[0].labels[0], "Desktop — Desktop");
+        assert_eq!(
+            host.storage().get("preview.startupProject/project").map(String::as_str),
+            Some("/project/Desktop2/Desktop2.csproj")
+        );
+        assert_eq!(
+            main.preview_targets[SHARED_LIBRARY].startup_project,
+            "/project/Desktop2/Desktop2.csproj",
+            "the evicted caches re-evaluate with the new startup project"
+        );
+        assert_eq!(main.sessions.len(), 1);
     }
 }

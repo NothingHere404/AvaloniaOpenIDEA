@@ -28,9 +28,10 @@ use openidea_plugin::{
 };
 use diagnostics::csharp_diagnostics;
 use util::{
-    BuildInfo, base_name, build_info, chinese_ui, ensure_axsg_lsp, ensure_tool_files, find_csproj,
-    is_axaml, is_viewmodel_candidate, join, norm, parent_dir, preview_path_key,
-    preview_startup_project, project_key, rel_in_project, same_path, tail, xml_tag_text,
+    BuildInfo, LaunchableProject, ProjectKind, base_name, build_info, chinese_ui, ensure_axsg_lsp,
+    ensure_tool_files, find_csproj, is_axaml, is_viewmodel_candidate, join, launchable_projects,
+    norm, parent_dir, preview_path_key, project_key, rel_in_project, same_path, startup_candidates,
+    tail, xml_tag_text,
 };
 
 use completion::{

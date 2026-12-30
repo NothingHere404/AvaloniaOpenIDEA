@@ -548,21 +548,135 @@ fn normalized_reference(project_file: &str, reference: &str) -> String {
     parts.join("/")
 }
 
-pub(super) fn preview_startup_project(project: &Project, library: &str) -> Result<String, Error> {
-    let mut candidates: Vec<String> = project.find_files("**/*.csproj", 500)?.into_iter().filter(|path| {
-        !same_path(path, library) && project.read_file(path).is_ok_and(|xml| {
-            xml_tag_text(&xml, "OutputType").is_some_and(|kind| matches!(kind.as_str(), "Exe" | "WinExe"))
-                && reference_includes(&xml).any(|reference| same_path(&normalized_reference(path, reference), library))
-        })
-    }).collect();
-    if candidates.len() == 1 {
-        return Ok(candidates.pop().unwrap());
+// ---------------------------------------------------------------------------
+// Project classification for the launchable-project selection box
+// ---------------------------------------------------------------------------
+
+/// What a .csproj builds for, from pure XML heuristics on the template
+/// properties (no MSBuild round-trip). Cross-platform Avalonia templates put
+/// the platform in `<RuntimeIdentifier>` or, since Avalonia 12, in the
+/// target framework moniker (`net11.0-android`), the WebAssembly SDK, or
+/// `<AndroidApplication>` / `<BrowserAssemblyName>`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ProjectKind {
+    Desktop,
+    Browser,
+    Android,
+    Ios,
+    MacCatalyst,
+    Other,
+}
+
+impl ProjectKind {
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            ProjectKind::Desktop => "Desktop",
+            ProjectKind::Browser => "Browser",
+            ProjectKind::Android => "Android",
+            ProjectKind::Ios => "iOS",
+            ProjectKind::MacCatalyst => "Mac Catalyst",
+            ProjectKind::Other => "Other",
+        }
     }
-    Err(Error::Failed(if candidates.is_empty() {
-        format!("{} is a class library. Open a workspace containing an Avalonia desktop executable that directly references it, then click Retry.", base_name(library))
+}
+
+fn executable_output(xml: &str) -> bool {
+    xml_tag_text(xml, "OutputType").is_some_and(|kind| {
+        kind.eq_ignore_ascii_case("Exe") || kind.eq_ignore_ascii_case("WinExe")
+    })
+}
+
+pub(super) fn classify_csproj(xml: &str) -> ProjectKind {
+    // RuntimeIdentifier is the explicit platform signal; the target framework
+    // moniker (net11.0-browser, net11.0-android, net11.0-ios, ...) carries it
+    // in the Avalonia 12 xplat templates, which set no RuntimeIdentifier.
+    let platform = [
+        xml_tag_text(xml, "RuntimeIdentifier"),
+        xml_tag_text(xml, "TargetFramework"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|value| value.to_ascii_lowercase())
+    .find(|value| !value.is_empty())
+    .unwrap_or_default();
+    let has = |needle: &str| platform.contains(needle);
+    let lower = xml.to_ascii_lowercase();
+
+    if has("browser")
+        || xml_tag_text(xml, "BrowserAssemblyName").is_some()
+        || lower.contains("microsoft.net.sdk.webassembly")
+    {
+        return ProjectKind::Browser;
+    }
+    if has("android")
+        || xml_tag_text(xml, "AndroidApplication")
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        return ProjectKind::Android;
+    }
+    if has("ios") {
+        return ProjectKind::Ios;
+    }
+    if has("maccatalyst") {
+        return ProjectKind::MacCatalyst;
+    }
+    if executable_output(xml) {
+        ProjectKind::Desktop
     } else {
-        format!("Multiple executable projects reference {}: {}. Open a workspace containing just the intended Avalonia startup project and its library, then click Retry.", base_name(library), candidates.join(", "))
-    }))
+        ProjectKind::Other
+    }
+}
+
+/// A workspace .csproj the user may pick as the project to launch or preview.
+#[derive(Clone)]
+pub(super) struct LaunchableProject {
+    pub csproj: String,
+    pub kind: ProjectKind,
+}
+
+/// Every *.csproj in the workspace the user may launch: Exe/WinExe projects,
+/// plus Browser heads of the stock xplat template whose `Microsoft.NET.Sdk.WebAssembly`
+/// SDK implies an executable output without an `<OutputType>`. Ordered by
+/// (lowercased) path so the selection box is deterministic.
+pub(super) fn launchable_projects(project: &Project) -> Result<Vec<LaunchableProject>, Error> {
+    let mut found = Vec::new();
+    for path in project.find_files("**/*.csproj", 500)? {
+        let Ok(xml) = project.read_file(&path) else { continue };
+        let kind = classify_csproj(&xml);
+        if executable_output(&xml) || matches!(kind, ProjectKind::Browser) {
+            found.push(LaunchableProject { csproj: path, kind });
+        }
+    }
+    found.sort_by(|a, b| a.csproj.to_ascii_lowercase().cmp(&b.csproj.to_ascii_lowercase()));
+    Ok(found)
+}
+
+/// Launchable projects that directly reference `library` via a
+/// `<ProjectReference>`, Desktop ones first, then others by path. The caller
+/// decides what an empty list means; only workspace-wide failures are errors.
+pub(super) fn startup_candidates(
+    project: &Project,
+    library: &str,
+) -> Result<Vec<LaunchableProject>, Error> {
+    let mut candidates: Vec<LaunchableProject> = launchable_projects(project)?
+        .into_iter()
+        .filter(|candidate| {
+            !same_path(&candidate.csproj, library)
+                && project.read_file(&candidate.csproj).is_ok_and(|xml| {
+                    reference_includes(&xml).any(|reference| {
+                        same_path(&normalized_reference(&candidate.csproj, reference), library)
+                    })
+                })
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        let a_desktop = matches!(a.kind, ProjectKind::Desktop);
+        let b_desktop = matches!(b.kind, ProjectKind::Desktop);
+        b_desktop
+            .cmp(&a_desktop)
+            .then_with(|| a.csproj.to_ascii_lowercase().cmp(&b.csproj.to_ascii_lowercase()))
+    });
+    Ok(candidates)
 }
 
 #[cfg(test)]
@@ -626,20 +740,6 @@ mod tests {
         assert!(info.target_path.ends_with("App.dll"));
         assert!(info.host_app.ends_with("Avalonia.Designer.HostApp.dll"));
         assert!(info.executable);
-    }
-
-    #[test]
-    fn recognizes_desktop_startup_project_for_referenced_library() {
-        use openidea_plugin::mock::MockHost;
-        let host = MockHost::install();
-        let invocation = host.invocation();
-        let project = invocation.project().unwrap();
-        let library = "/project/Library/Views.csproj";
-        let startup = "/project/Sample/Desktop.csproj";
-        host.add_file(library, "<Project />");
-        host.add_file(startup, r#"<Project><PropertyGroup><OutputType>WinExe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include='..\Library\Views.csproj' /></ItemGroup></Project>"#);
-        host.add_file("/project/Other/Other.csproj", r#"<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include="../Library/Other.csproj" /></ItemGroup></Project>"#);
-        assert_eq!(preview_startup_project(&project, library).unwrap(), startup);
     }
 
     #[test]
@@ -721,5 +821,140 @@ mod tests {
         assert!(window_axaml.contains("<Window"));
         assert!(window_axaml.contains("Width=\"800\" Height=\"450\""));
         assert!(window_cs.contains("public partial class MainWindow : Window"));
+    }
+
+    #[test]
+    fn classifies_real_template_heads() {
+        // avalonia.app / avalonia.mvvm desktop template.
+        let desktop = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>WinExe</OutputType><TargetFramework>net9.0</TargetFramework></PropertyGroup></Project>"#;
+        assert_eq!(classify_csproj(desktop), ProjectKind::Desktop);
+        let mvvm = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net9.0</TargetFramework></PropertyGroup></Project>"#;
+        assert_eq!(classify_csproj(mvvm), ProjectKind::Desktop);
+
+        // Real avalonia.xplat Demo.Desktop head: WinExe, plain framework moniker.
+        let xplat_desktop = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>WinExe</OutputType><TargetFramework>net11.0</TargetFramework></PropertyGroup></Project>"#;
+        assert_eq!(classify_csproj(xplat_desktop), ProjectKind::Desktop);
+
+        // Real Demo.Browser head: WebAssembly SDK + browser TFM, no OutputType.
+        let browser_head = r#"<Project Sdk="Microsoft.NET.Sdk.WebAssembly"><PropertyGroup><TargetFramework>net11.0-browser</TargetFramework></PropertyGroup></Project>"#;
+        assert_eq!(classify_csproj(browser_head), ProjectKind::Browser);
+        let browser_rid = r#"<Project><PropertyGroup><OutputType>Exe</OutputType><RuntimeIdentifier>browser-wasm</RuntimeIdentifier><BrowserAssemblyName>Demo.Browser</BrowserAssemblyName></PropertyGroup></Project>"#;
+        assert_eq!(classify_csproj(browser_rid), ProjectKind::Browser);
+
+        // Real Demo.Android / Demo.iOS heads: platform only in the target
+        // framework moniker; AndroidApplication also accepted.
+        let android_head = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0-android</TargetFramework></PropertyGroup></Project>"#;
+        assert_eq!(classify_csproj(android_head), ProjectKind::Android);
+        let android_flag = r#"<Project><PropertyGroup><OutputType>Exe</OutputType><AndroidApplication>true</AndroidApplication></PropertyGroup></Project>"#;
+        assert_eq!(classify_csproj(android_flag), ProjectKind::Android);
+        let ios_head = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0-ios</TargetFramework></PropertyGroup></Project>"#;
+        assert_eq!(classify_csproj(ios_head), ProjectKind::Ios);
+        let catalyst = r#"<Project><PropertyGroup><OutputType>Exe</OutputType><RuntimeIdentifier>maccatalyst-arm64</RuntimeIdentifier></PropertyGroup></Project>"#;
+        assert_eq!(classify_csproj(catalyst), ProjectKind::MacCatalyst);
+
+        // Real Demo.csproj shared library: no OutputType, not launchable.
+        let library = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup></Project>"#;
+        assert_eq!(classify_csproj(library), ProjectKind::Other);
+        assert!(!executable_output(library));
+    }
+
+    #[test]
+    fn labels_project_kinds() {
+        assert_eq!(ProjectKind::Desktop.label(), "Desktop");
+        assert_eq!(ProjectKind::Browser.label(), "Browser");
+        assert_eq!(ProjectKind::Android.label(), "Android");
+        assert_eq!(ProjectKind::Ios.label(), "iOS");
+        assert_eq!(ProjectKind::MacCatalyst.label(), "Mac Catalyst");
+        assert_eq!(ProjectKind::Other.label(), "Other");
+    }
+
+    #[test]
+    fn launchable_projects_keep_only_executables_sorted_by_path() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install();
+        host.add_file(
+            "/project/Demo/Demo.csproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup></Project>"#,
+        );
+        host.add_file(
+            "/project/Demo.Desktop/Demo.Desktop.csproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>WinExe</OutputType><TargetFramework>net11.0</TargetFramework></PropertyGroup></Project>"#,
+        );
+        host.add_file(
+            "/project/Demo.Browser/Demo.Browser.csproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk.WebAssembly"><PropertyGroup><TargetFramework>net11.0-browser</TargetFramework></PropertyGroup></Project>"#,
+        );
+        host.add_file(
+            "/project/Demo.Android/Demo.Android.csproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0-android</TargetFramework></PropertyGroup></Project>"#,
+        );
+        host.add_file(
+            "/project/Root.csproj",
+            r#"<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>"#,
+        );
+        let project = host.invocation().project().unwrap();
+        let found = launchable_projects(&project).unwrap();
+        let paths: Vec<&str> = found.iter().map(|item| item.csproj.as_str()).collect();
+        // The shared library is not launchable; the stock template's browser
+        // head counts as launchable despite having no OutputType (the
+        // WebAssembly SDK implies it). The rest are sorted by path.
+        assert_eq!(
+            paths,
+            [
+                "/project/Demo.Android/Demo.Android.csproj",
+                "/project/Demo.Browser/Demo.Browser.csproj",
+                "/project/Demo.Desktop/Demo.Desktop.csproj",
+                "/project/Root.csproj",
+            ]
+        );
+        assert_eq!(found[0].kind, ProjectKind::Android);
+        assert_eq!(found[1].kind, ProjectKind::Browser);
+        assert_eq!(found[2].kind, ProjectKind::Desktop);
+        assert_eq!(found[3].kind, ProjectKind::Desktop);
+    }
+
+    #[test]
+    fn startup_candidates_order_desktop_first_and_match_references() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install();
+        let library = "/project/Demo/Demo.csproj";
+        host.add_file(
+            library,
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup></Project>"#,
+        );
+        // Android head with a single-quoted, backslash relative reference.
+        host.add_file(
+            "/project/Demo.Android/Demo.Android.csproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0-android</TargetFramework></PropertyGroup><ItemGroup><ProjectReference Include='..\Demo\Demo.csproj' /></ItemGroup></Project>"#,
+        );
+        // Desktop head with a double-quoted forward-slash reference.
+        host.add_file(
+            "/project/Demo.Desktop/Demo.Desktop.csproj",
+            r#"<Project><PropertyGroup><OutputType>WinExe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include="../Demo/Demo.csproj" /></ItemGroup></Project>"#,
+        );
+        // An executable that references something else is not a candidate.
+        host.add_file(
+            "/project/Tools/Tools.csproj",
+            r#"<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include="../Demo/Other.csproj" /></ItemGroup></Project>"#,
+        );
+        let project = host.invocation().project().unwrap();
+        let candidates = startup_candidates(&project, library).unwrap();
+        let paths: Vec<&str> = candidates.iter().map(|item| item.csproj.as_str()).collect();
+        // Desktop first, then the other kind; the unrelated exe is excluded.
+        assert_eq!(
+            paths,
+            [
+                "/project/Demo.Desktop/Demo.Desktop.csproj",
+                "/project/Demo.Android/Demo.Android.csproj",
+            ]
+        );
+        assert_eq!(candidates[0].kind, ProjectKind::Desktop);
+        assert_eq!(candidates[1].kind, ProjectKind::Android);
+        // A library nothing references yields an empty list, not an error.
+        host.add_file(
+            "/project/Alone/Alone.csproj",
+            r#"<Project><PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup></Project>"#,
+        );
+        assert!(startup_candidates(&project, "/project/Alone/Alone.csproj").unwrap().is_empty());
     }
 }
