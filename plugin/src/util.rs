@@ -565,6 +565,107 @@ pub(super) fn preview_startup_project(project: &Project, library: &str) -> Resul
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Launchable projects and their head kind (Desktop / Browser / Android / …)
+// ---------------------------------------------------------------------------
+
+/// Which Avalonia head a launchable (.NET Exe/WinExe) project is. An
+/// `avalonia.xplat` workspace offers one head per platform; only the Desktop
+/// head can feed the windowless designer preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProjectKind {
+    Desktop,
+    Browser,
+    Android,
+    Ios,
+    MacCatalyst,
+    Other,
+}
+
+impl ProjectKind {
+    /// The name shown in the preview-project selection box.
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            ProjectKind::Desktop => "Desktop",
+            ProjectKind::Browser => "Browser",
+            ProjectKind::Android => "Android",
+            ProjectKind::Ios => "iOS",
+            ProjectKind::MacCatalyst => "Mac Catalyst",
+            ProjectKind::Other => "Other",
+        }
+    }
+}
+
+/// A launchable project of the open workspace, with its head kind.
+#[derive(Clone)]
+pub(super) struct LaunchableProject {
+    pub csproj: String,
+    pub kind: ProjectKind,
+}
+
+/// Classifies a .csproj from its XML: the `RuntimeIdentifier` of an Avalonia
+/// head decides the kind (browser-wasm, android-\*, ios-\*, maccatalyst-\*);
+/// an Exe/WinExe without such a marker is the Desktop head. Projects that
+/// are not executable at all are `Other` and not launchable.
+pub(super) fn project_kind(xml: &str) -> ProjectKind {
+    let rid = xml_tag_text(xml, "RuntimeIdentifier")
+        .map(|rid| rid.to_ascii_lowercase())
+        .unwrap_or_default();
+    if rid.contains("browser-wasm") || xml_tag_text(xml, "BrowserAssemblyName").is_some() {
+        return ProjectKind::Browser;
+    }
+    let executable =
+        xml_tag_text(xml, "OutputType").is_some_and(|kind| matches!(kind.as_str(), "Exe" | "WinExe"));
+    if !executable {
+        return ProjectKind::Other;
+    }
+    if rid.starts_with("android") {
+        ProjectKind::Android
+    } else if rid.starts_with("ios") {
+        ProjectKind::Ios
+    } else if rid.starts_with("maccatalyst") {
+        ProjectKind::MacCatalyst
+    } else {
+        ProjectKind::Desktop
+    }
+}
+
+fn launchable_rank(candidate: &LaunchableProject) -> u8 {
+    u8::from(candidate.kind != ProjectKind::Desktop)
+}
+
+/// Every launchable (Exe/WinExe) .csproj of the workspace, Desktop first.
+pub(super) fn launchable_projects(project: &Project) -> Result<Vec<LaunchableProject>, Error> {
+    let mut found = Vec::new();
+    for path in project.find_files("**/*.csproj", 500)? {
+        let kind = project
+            .read_file(&path)
+            .map(|xml| project_kind(&xml))
+            .unwrap_or(ProjectKind::Other);
+        if kind != ProjectKind::Other {
+            found.push(LaunchableProject { csproj: path, kind });
+        }
+    }
+    found.sort_by(|a, b| launchable_rank(a).cmp(&launchable_rank(b)).then_with(|| a.csproj.cmp(&b.csproj)));
+    Ok(found)
+}
+
+/// The launchable projects that directly reference `library`, Desktop first.
+pub(super) fn startup_candidates(project: &Project, library: &str) -> Result<Vec<LaunchableProject>, Error> {
+    let mut candidates: Vec<LaunchableProject> = launchable_projects(project)?
+        .into_iter()
+        .filter(|candidate| {
+            !same_path(&candidate.csproj, library)
+                && project.read_file(&candidate.csproj).is_ok_and(|xml| {
+                    reference_includes(&xml)
+                        .any(|reference| same_path(&normalized_reference(&candidate.csproj, &reference), library))
+                })
+        })
+        .collect();
+    candidates.sort_by(|a, b| launchable_rank(a).cmp(&launchable_rank(b)).then_with(|| a.csproj.cmp(&b.csproj)));
+    Ok(candidates)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +741,47 @@ mod tests {
         host.add_file(startup, r#"<Project><PropertyGroup><OutputType>WinExe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include='..\Library\Views.csproj' /></ItemGroup></Project>"#);
         host.add_file("/project/Other/Other.csproj", r#"<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include="../Library/Other.csproj" /></ItemGroup></Project>"#);
         assert_eq!(preview_startup_project(&project, library).unwrap(), startup);
+    }
+
+    #[test]
+    fn classifies_avalonia_heads_from_csproj_xml() {
+        assert_eq!(project_kind("<Project />"), ProjectKind::Other);
+        assert_eq!(project_kind("<Project><PropertyGroup><OutputType>Library</OutputType></PropertyGroup></Project>"), ProjectKind::Other);
+        assert_eq!(project_kind("<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>"), ProjectKind::Desktop);
+        assert_eq!(project_kind("<Project><PropertyGroup><OutputType>WinExe</OutputType></PropertyGroup></Project>"), ProjectKind::Desktop);
+        assert_eq!(project_kind("<Project><PropertyGroup><OutputType>Exe</OutputType><RuntimeIdentifier>browser-wasm</RuntimeIdentifier></PropertyGroup></Project>"), ProjectKind::Browser);
+        assert_eq!(project_kind("<Project><PropertyGroup><OutputType>Exe</OutputType><RuntimeIdentifier>android-arm64</RuntimeIdentifier></PropertyGroup></Project>"), ProjectKind::Android);
+        assert_eq!(project_kind("<Project><PropertyGroup><OutputType>Exe</OutputType><RuntimeIdentifier>ios-arm64</RuntimeIdentifier></PropertyGroup></Project>"), ProjectKind::Ios);
+        assert_eq!(project_kind("<Project><PropertyGroup><OutputType>Exe</OutputType><RuntimeIdentifier>maccatalyst-arm64</RuntimeIdentifier></PropertyGroup></Project>"), ProjectKind::MacCatalyst);
+        assert_eq!(ProjectKind::Desktop.label(), "Desktop");
+        assert_eq!(ProjectKind::Ios.label(), "iOS");
+    }
+
+    #[test]
+    fn lists_launchables_and_startup_candidates_desktop_first() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install();
+        let reference = "<ItemGroup><ProjectReference Include=\"../../Lib/Lib.csproj\" /></ItemGroup>";
+        host.add_file("/project/Lib/Lib.csproj", "<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
+        host.add_file("/project/Heads/Desktop/Desktop.csproj", &format!(r#"<Project><PropertyGroup><OutputType>WinExe</OutputType></PropertyGroup>{reference}</Project>"#));
+        host.add_file("/project/Heads/Browser/Browser.csproj", &format!(r#"<Project><PropertyGroup><OutputType>Exe</OutputType><RuntimeIdentifier>browser-wasm</RuntimeIdentifier></PropertyGroup>{reference}</Project>"#));
+        host.add_file("/project/Heads/Android/Android.csproj", r#"<Project><PropertyGroup><OutputType>Exe</OutputType><RuntimeIdentifier>android-arm64</RuntimeIdentifier></PropertyGroup></Project>"#);
+        host.add_file("/project/Heads/Ios/Ios.csproj", r#"<Project><PropertyGroup><OutputType>Exe</OutputType><RuntimeIdentifier>ios-arm64</RuntimeIdentifier></PropertyGroup></Project>"#);
+        host.add_file("/project/Heads/Mac/MacCatalyst.csproj", r#"<Project><PropertyGroup><OutputType>Exe</OutputType><RuntimeIdentifier>maccatalyst-arm64</RuntimeIdentifier></PropertyGroup></Project>"#);
+        let project = host.invocation().project().unwrap();
+
+        let launchables = launchable_projects(&project).unwrap();
+        assert_eq!(launchables.len(), 5, "the shared library is not launchable");
+        assert_eq!(launchables[0].kind, ProjectKind::Desktop, "Desktop sorts first");
+        let mut kinds: Vec<ProjectKind> = launchables.iter().map(|p| p.kind).collect();
+        kinds.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        assert_eq!(kinds, vec![ProjectKind::Android, ProjectKind::Browser, ProjectKind::Desktop, ProjectKind::Ios, ProjectKind::MacCatalyst]);
+
+        // Only the Desktop and Browser heads reference the library.
+        let candidates = startup_candidates(&project, "/project/Lib/Lib.csproj").unwrap();
+        let csprojs: Vec<&str> = candidates.iter().map(|c| base_name(&c.csproj)).collect();
+        assert_eq!(csprojs, vec!["Desktop.csproj", "Browser.csproj"]);
+        assert!(startup_candidates(&project, "/project/Heads/Ios/Ios.csproj").unwrap().is_empty());
     }
 
     #[test]
