@@ -651,17 +651,17 @@ pub(super) struct LaunchableProject {
     pub kind: ProjectKind,
 }
 
-/// Every *.csproj in the workspace with an Exe/WinExe OutputType, ordered by
+/// Every *.csproj in the workspace the user may launch: Exe/WinExe projects,
+/// plus Browser heads of the stock xplat template whose `Microsoft.NET.Sdk.WebAssembly`
+/// SDK implies an executable output without an `<OutputType>`. Ordered by
 /// (lowercased) path so the selection box is deterministic.
 pub(super) fn launchable_projects(project: &Project) -> Result<Vec<LaunchableProject>, Error> {
     let mut found = Vec::new();
     for path in project.find_files("**/*.csproj", 500)? {
         let Ok(xml) = project.read_file(&path) else { continue };
-        if executable_output(&xml) {
-            found.push(LaunchableProject {
-                csproj: path,
-                kind: classify_csproj(&xml),
-            });
+        let kind = classify_csproj(&xml);
+        if executable_output(&xml) || matches!(kind, ProjectKind::Browser) {
+            found.push(LaunchableProject { csproj: path, kind });
         }
     }
     found.sort_by(|a, b| a.csproj.to_ascii_lowercase().cmp(&b.csproj.to_ascii_lowercase()));
@@ -926,19 +926,22 @@ mod tests {
         let project = host.invocation().project().unwrap();
         let found = launchable_projects(&project).unwrap();
         let paths: Vec<&str> = found.iter().map(|item| item.csproj.as_str()).collect();
-        // The shared library and the browser head (no OutputType in the
-        // template) are not launchable; the rest are sorted by path.
+        // The shared library is not launchable; the stock template's browser
+        // head counts as launchable despite having no OutputType (the
+        // WebAssembly SDK implies it). The rest are sorted by path.
         assert_eq!(
             paths,
             [
                 "/project/Demo.Android/Demo.Android.csproj",
+                "/project/Demo.Browser/Demo.Browser.csproj",
                 "/project/Demo.Desktop/Demo.Desktop.csproj",
                 "/project/Root.csproj",
             ]
         );
         assert_eq!(found[0].kind, ProjectKind::Android);
-        assert_eq!(found[1].kind, ProjectKind::Desktop);
+        assert_eq!(found[1].kind, ProjectKind::Browser);
         assert_eq!(found[2].kind, ProjectKind::Desktop);
+        assert_eq!(found[3].kind, ProjectKind::Desktop);
     }
 
     #[test]
