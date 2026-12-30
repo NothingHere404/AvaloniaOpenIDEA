@@ -548,23 +548,6 @@ fn normalized_reference(project_file: &str, reference: &str) -> String {
     parts.join("/")
 }
 
-pub(super) fn preview_startup_project(project: &Project, library: &str) -> Result<String, Error> {
-    let mut candidates: Vec<String> = project.find_files("**/*.csproj", 500)?.into_iter().filter(|path| {
-        !same_path(path, library) && project.read_file(path).is_ok_and(|xml| {
-            xml_tag_text(&xml, "OutputType").is_some_and(|kind| matches!(kind.as_str(), "Exe" | "WinExe"))
-                && reference_includes(&xml).any(|reference| same_path(&normalized_reference(path, reference), library))
-        })
-    }).collect();
-    if candidates.len() == 1 {
-        return Ok(candidates.pop().unwrap());
-    }
-    Err(Error::Failed(if candidates.is_empty() {
-        format!("{} is a class library. Open a workspace containing an Avalonia desktop executable that directly references it, then click Retry.", base_name(library))
-    } else {
-        format!("Multiple executable projects reference {}: {}. Open a workspace containing just the intended Avalonia startup project and its library, then click Retry.", base_name(library), candidates.join(", "))
-    }))
-}
-
 // ---------------------------------------------------------------------------
 // Project classification for the launchable-project selection box
 // ---------------------------------------------------------------------------
@@ -757,20 +740,6 @@ mod tests {
         assert!(info.target_path.ends_with("App.dll"));
         assert!(info.host_app.ends_with("Avalonia.Designer.HostApp.dll"));
         assert!(info.executable);
-    }
-
-    #[test]
-    fn recognizes_desktop_startup_project_for_referenced_library() {
-        use openidea_plugin::mock::MockHost;
-        let host = MockHost::install();
-        let invocation = host.invocation();
-        let project = invocation.project().unwrap();
-        let library = "/project/Library/Views.csproj";
-        let startup = "/project/Sample/Desktop.csproj";
-        host.add_file(library, "<Project />");
-        host.add_file(startup, r#"<Project><PropertyGroup><OutputType>WinExe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include='..\Library\Views.csproj' /></ItemGroup></Project>"#);
-        host.add_file("/project/Other/Other.csproj", r#"<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include="../Library/Other.csproj" /></ItemGroup></Project>"#);
-        assert_eq!(preview_startup_project(&project, library).unwrap(), startup);
     }
 
     #[test]
