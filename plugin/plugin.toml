@@ -58,11 +58,6 @@ title = "Avalonia: Restart Preview"
 category = "Avalonia"
 
 [[contributes.commands]]
-id = "select-preview-project"
-title = "Avalonia: Select Preview Project…"
-category = "Avalonia"
-
-[[contributes.commands]]
 id = "new-project"
 title = "Avalonia: New Project…"
 category = "Avalonia"
@@ -119,11 +114,6 @@ submenu = "Avalonia"
 [[contributes.menus]]
 menu = "projectView.context"
 command = "restart-preview"
-submenu = "Avalonia"
-
-[[contributes.menus]]
-menu = "projectView.context"
-command = "select-preview-project"
 submenu = "Avalonia"
 
 [[contributes.menus]]

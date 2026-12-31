@@ -64,6 +64,10 @@ struct Main {
     builds: HashMap<String, BuildInfo>,
     preview_targets: HashMap<String, PreviewTarget>,
     preview_projects: HashMap<String, String>,
+    /// Candidate launchable projects per previewed .csproj (the toolbar
+    /// dropdown's list), enumerated once per candidate set until the project
+    /// closes (see `preview::preview_candidate_set`).
+    preview_candidates: HashMap<String, Vec<LaunchableProject>>,
     windows: HashMap<String, WindowState>,
     preview_idle_timer_active: bool,
     /// Cached CommunityToolkit.Mvvm generated members for editor assistance.
@@ -97,6 +101,7 @@ impl Default for Main {
             builds: HashMap::new(),
             preview_targets: HashMap::new(),
             preview_projects: HashMap::new(),
+            preview_candidates: HashMap::new(),
             windows: HashMap::new(),
             preview_idle_timer_active: false,
             mvvm: MvvmIndex::default(),
@@ -424,6 +429,8 @@ impl Plugin for Main {
                     let key = norm(root).to_ascii_lowercase();
                     self.windows.remove(&key);
                     self.sessions.remove(&key);
+                    self.preview_candidates
+                        .retain(|csproj, _| !preview_path_key(csproj).starts_with(&key));
                     if self.mvvm.root.eq_ignore_ascii_case(&norm(root)) {
                         self.mvvm.reset();
                     }

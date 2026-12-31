@@ -2,6 +2,10 @@
 //! sessions, the preview pane's message handling, the scheduling around
 //! typing, and the launchable-project selection that decides which project
 //! the preview renders from (Desktop heads only).
+//!
+//! The selection is a dropdown in the preview toolbar (web/index.html): the
+//! plugin posts `{"op":"startup-projects","show","items","selected"}` and
+//! handles `{"op":"select-startup-project","csproj"}`.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -9,7 +13,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use openidea_plugin::host::{self, Child, Command};
-use openidea_plugin::{Error, FileKind, FileStat, Invocation, LogLevel, PickItem, Project, Severity};
+use openidea_plugin::{Error, FileKind, FileStat, Invocation, LogLevel, Project, Severity};
 use serde_json::{Value, json};
 
 use crate::{
@@ -39,12 +43,9 @@ fn preview_choice_storage_key(project_key: &str) -> String {
 /// Why the preview target could not be resolved this round.
 #[derive(Debug)]
 enum PreviewErr {
-    /// The user dismissed the selection box: no preview this round and no
-    /// error latch; the next poll asks again.
-    Cancelled,
     /// A non-Desktop launchable project was resolved: the pane explains it
-    /// with a latched failure (stage "project") whose Retry re-opens the
-    /// selection box.
+    /// with a latched failure (stage "project") pointing at the toolbar
+    /// dropdown.
     NotDesktop(String),
     /// A hard failure, latched with stage "start".
     Failed(Error),
@@ -269,17 +270,9 @@ fn previewer_exited_message(code: i64, stderr: &str) -> String {
 /// Desktop head (stage "project").
 fn not_desktop_message(name: &str, kind: ProjectKind) -> String {
     if chinese_ui() {
-        format!("预览需要 Desktop 类型的可启动项目 — {name} 是 {}。请选择 Desktop 项目。", kind.label())
+        format!("预览需要 Desktop 类型的可启动项目 — {name} 是 {}。请在工具栏的下拉框中选择 Desktop 项目。", kind.label())
     } else {
-        format!("Preview renders from a Desktop launchable project — {name} is {}. Choose a Desktop project.", kind.label())
-    }
-}
-
-/// The project-relative .csproj path shown as a selection-box description.
-fn candidate_description(project: &Project, csproj: &str) -> String {
-    match project.root() {
-        Ok(root) => rel_in_project(&root, csproj).trim_start_matches('/').to_string(),
-        Err(_) => csproj.to_string(),
+        format!("Preview renders from a Desktop launchable project — {name} is {}. Choose a Desktop project in the toolbar dropdown.", kind.label())
     }
 }
 
@@ -321,6 +314,7 @@ impl Main {
             self.builds.clear();
             self.preview_targets.clear();
             self.preview_projects.clear();
+            self.preview_candidates.clear();
             for window in self.windows.values_mut() {
                 window.frames.clear();
             }
@@ -423,21 +417,37 @@ impl Main {
         Ok(csproj)
     }
 
-    /// Resolves which launchable project feeds the preview of `csproj`'s XAML:
-    /// the startup project remembered for the workspace while the workspace
-    /// still offers it, otherwise the single Desktop candidate when there is
-    /// exactly one, otherwise the selection box (`host::pick`) listing every
-    /// candidate. The answer is remembered per workspace.
-    fn preview_startup_choice(
+    /// The only Desktop candidate of `candidates`, when there is exactly one.
+    fn single_desktop(candidates: &[LaunchableProject]) -> Option<&LaunchableProject> {
+        let mut desktops = candidates.iter().filter(|candidate| candidate.kind == ProjectKind::Desktop);
+        desktops.next().filter(|_| desktops.next().is_none())
+    }
+
+    /// The candidate launchable projects for `csproj`'s preview, enumerated
+    /// once per candidate set and cached in `Main` (no find_files/read_file
+    /// per poll): the heads referencing the library — or every launchable
+    /// project of the workspace when the library has none, or when `csproj`
+    /// is itself launchable. Desktop entries first, ties by path.
+    fn preview_candidate_set(
         &mut self,
         project: &Project,
         csproj: &str,
         info: &BuildInfo,
-    ) -> Result<LaunchableProject, PreviewErr> {
-        let mut candidates: Vec<LaunchableProject> = if info.executable {
+    ) -> Result<Vec<LaunchableProject>, PreviewErr> {
+        if let Some(cached) = self.preview_candidates.get(csproj) {
+            return Ok(cached.clone());
+        }
+        let mut candidates = if info.executable {
             launchable_projects(project)?
         } else {
-            startup_candidates(project, csproj)?
+            let heads = startup_candidates(project, csproj)?;
+            if heads.is_empty() {
+                // No head references the library: fall back to every
+                // launchable project so the dropdown still offers a choice.
+                launchable_projects(project)?
+            } else {
+                heads
+            }
         };
         // The previewed project counts as launchable when the MSBuild
         // evaluation says so, even when its OutputType lives in an imported
@@ -445,76 +455,156 @@ impl Main {
         if info.executable && !candidates.iter().any(|c| same_path(&c.csproj, csproj)) {
             candidates.insert(0, LaunchableProject { csproj: csproj.to_string(), kind: ProjectKind::Desktop });
         }
-        // A single launchable project in scope — today's silent behaviour,
-        // including a plain app workspace and one library head. The
-        // Desktop-only gate below explains a single non-Desktop head.
-        if candidates.len() == 1 {
-            return Ok(candidates.pop().unwrap());
-        }
-        if candidates.is_empty() {
-            return Err(PreviewErr::Failed(Error::Failed(format!(
-                "{} is a class library. Open a workspace containing an Avalonia desktop executable that directly references it, then click Retry.",
-                base_name(csproj)
-            ))));
-        }
-        // Desktop entries first in the selection box, ties by path.
         candidates.sort_by(|a, b| {
             let desktop = |candidate: &LaunchableProject| matches!(candidate.kind, ProjectKind::Desktop);
             desktop(b)
                 .cmp(&desktop(a))
                 .then_with(|| a.csproj.to_ascii_lowercase().cmp(&b.csproj.to_ascii_lowercase()))
         });
-        let storage_key = preview_choice_storage_key(&project_key(project));
-        // The remembered choice, while the workspace still offers that project.
-        if let Ok(Some(saved)) = host::storage::get(&storage_key)
-            && let Some(found) = candidates.iter().find(|candidate| same_path(&candidate.csproj, &saved))
-        {
-            return Ok(found.clone());
-        }
-        // Exactly one Desktop candidate: select it silently and remember it.
-        let mut desktops = candidates.iter().filter(|candidate| candidate.kind == ProjectKind::Desktop);
-        if let Some(desktop) = desktops.next().filter(|_| desktops.next().is_none()) {
-            let _ = host::storage::set(&storage_key, &desktop.csproj);
-            return Ok(desktop.clone());
-        }
-        // The selection box: every candidate as "<project> — <kind>", Desktop
-        // entries first, with the project-relative .csproj path as the
-        // description. Cancelling leaves the round without a preview.
-        let items: Vec<PickItem> = candidates
-            .iter()
-            .map(|candidate| {
-                PickItem::new(&candidate.csproj, &format!("{} — {}", project_stem(&candidate.csproj), candidate.kind.label()))
-                    .description(&candidate_description(project, &candidate.csproj))
-            })
-            .collect();
-        let title = if chinese_ui() { "选择预览启动项目" } else { "Choose the preview startup project" };
-        let chosen = host::pick(title, &items)?.ok_or(PreviewErr::Cancelled)?;
-        let _ = host::storage::set(&storage_key, &chosen);
-        candidates
-            .into_iter()
-            .find(|candidate| same_path(&candidate.csproj, &chosen))
-            .ok_or_else(|| {
-                PreviewErr::Failed(Error::Failed(format!("{chosen} is no longer a launchable project of this workspace.")))
-            })
+        self.preview_candidates.insert(csproj.to_string(), candidates.clone());
+        Ok(candidates)
     }
 
-    fn preview_target(&mut self, project: &Project, csproj: &str) -> Result<PreviewTarget, PreviewErr> {
+    /// Posts the toolbar dropdown state: the candidate launchable projects
+    /// with `selected` preselected — null while the choice is awaited.
+    /// `show` is false when there is nothing to choose. A resolved choice
+    /// leads the list (coordinator ruling #123), so the page's
+    /// selected-else-first-item fallback always displays the right selection;
+    /// without one, Desktop entries come first.
+    fn post_startup_projects(&self, page: &PreviewPage, items: &[LaunchableProject], show: bool, selected: Option<&str>) {
+        let mut ordered: Vec<&LaunchableProject> = items.iter().collect();
+        if let Some(selected) = selected
+            && let Some(position) = ordered.iter().position(|candidate| same_path(&candidate.csproj, selected))
+        {
+            let chosen = ordered.remove(position);
+            ordered.insert(0, chosen);
+        }
+        page.post(json!({
+            "op": "startup-projects",
+            "show": show,
+            "items": ordered
+                .iter()
+                .map(|candidate| json!({
+                    "csproj": candidate.csproj,
+                    "name": project_stem(&candidate.csproj),
+                    "kind": candidate.kind.label(),
+                }))
+                .collect::<Vec<_>>(),
+            "selected": selected,
+        }));
+    }
+
+    /// Re-posts the dropdown state for a reopened preview page from the
+    /// cached candidate set only — it never enumerates or evaluates MSBuild.
+    fn sync_startup_projects(&self, project: &Project, path: &str, page: &PreviewPage) {
+        let Some(csproj) = self.preview_projects.get(&preview_path_key(path)) else { return };
+        let Some(candidates) = self.preview_candidates.get(csproj) else { return };
+        let show = candidates.len() >= 2;
+        let selected = if !show {
+            None
+        } else {
+            let storage_key = preview_choice_storage_key(&project_key(project));
+            let saved = host::storage::get(&storage_key)
+                .ok()
+                .flatten()
+                .and_then(|saved| candidates.iter().find(|candidate| same_path(&candidate.csproj, &saved)).map(|candidate| candidate.csproj.clone()));
+            saved.or_else(|| Self::single_desktop(candidates).map(|candidate| candidate.csproj.clone()))
+        };
+        self.post_startup_projects(page, candidates, show, selected.as_deref());
+    }
+
+    /// Resolves the preview target for the .csproj owning `path`'s XAML and
+    /// keeps the toolbar dropdown in sync: `startup-projects` is posted when
+    /// the candidate set is first enumerated and after every resolved
+    /// selection. While the choice is ambiguous (several candidates, no
+    /// single Desktop head, nothing remembered) the pane asks for the
+    /// dropdown instead of latching an error — `Ok(None)` then waits for the
+    /// page's `select-startup-project` message.
+    fn preview_target(
+        &mut self,
+        project: &Project,
+        csproj: &str,
+        page: &PreviewPage,
+    ) -> Result<Option<PreviewTarget>, PreviewErr> {
         if let Some(target) = self.preview_targets.get(csproj) {
-            return Ok(target.clone());
+            return Ok(Some(target.clone()));
         }
         let info = self.preview_build(project, csproj)?;
-        let chosen = self.preview_startup_choice(project, csproj, &info)?;
+        let fresh = !self.preview_candidates.contains_key(csproj);
+        let candidates = self.preview_candidate_set(project, csproj, &info)?;
+
+        // A single launchable project in scope — today's silent behaviour;
+        // the dropdown stays hidden and the gate below explains a lone
+        // non-Desktop head.
+        if candidates.len() == 1 {
+            if fresh {
+                self.post_startup_projects(page, &[], false, None);
+            }
+            let chosen = candidates.into_iter().next().unwrap();
+            return self.desktop_preview_target(project, csproj, &info, &chosen).map(Some);
+        }
+        if candidates.is_empty() {
+            if fresh {
+                self.post_startup_projects(page, &[], false, None);
+            }
+            return Err(PreviewErr::Failed(Error::Failed(format!(
+                "{} is a class library. Open a workspace containing an Avalonia desktop executable that directly references it, then click Retry.",
+                base_name(csproj)
+            ))));
+        }
+
+        // The remembered choice while the workspace still offers it, else the
+        // single Desktop candidate (remembered too). Ambiguous otherwise.
+        let storage_key = preview_choice_storage_key(&project_key(project));
+        let saved = host::storage::get(&storage_key)
+            .ok()
+            .flatten()
+            .and_then(|saved| candidates.iter().find(|candidate| same_path(&candidate.csproj, &saved)).cloned());
+        let chosen = match saved.clone() {
+            Some(choice) => Some(choice),
+            None => Self::single_desktop(&candidates).cloned(),
+        };
+        // Remember the silently selected Desktop head.
+        if saved.is_none() && let Some(choice) = &chosen {
+            let _ = host::storage::set(&storage_key, &choice.csproj);
+        }
+        // Keep the dropdown in sync whenever the candidate set is new or a
+        // choice resolved; while it stays ambiguous the page keeps the list
+        // it already has.
+        if fresh || chosen.is_some() {
+            self.post_startup_projects(page, &candidates, true, chosen.as_ref().map(|choice| choice.csproj.as_str()));
+        }
+        let Some(chosen) = chosen else {
+            if fresh {
+                page.post(json!({
+                    "op": "status",
+                    "text": "Choose the preview startup project in the toolbar.",
+                    "zh": "在工具栏选择预览启动项目。",
+                }));
+            }
+            return Ok(None);
+        };
         // Only a Desktop head can feed the windowless designer preview; the
         // pane explains any other choice with a latched failure (stage
-        // "project") whose Retry re-opens the selection box.
+        // "project") pointing at the toolbar dropdown.
         if chosen.kind != ProjectKind::Desktop {
             return Err(PreviewErr::NotDesktop(not_desktop_message(&project_stem(&chosen.csproj), chosen.kind)));
         }
+        Ok(Some(self.desktop_preview_target(project, csproj, &info, &chosen)?))
+    }
+
+    fn desktop_preview_target(
+        &mut self,
+        project: &Project,
+        csproj: &str,
+        info: &BuildInfo,
+        chosen: &LaunchableProject,
+    ) -> Result<PreviewTarget, PreviewErr> {
         let startup = self.preview_build(project, &chosen.csproj)?;
         let target = PreviewTarget {
             xaml_assembly: join(parent_dir(&startup.target_path), base_name(&info.target_path)),
             startup,
-            startup_project: chosen.csproj,
+            startup_project: chosen.csproj.clone(),
         };
         self.preview_targets.insert(csproj.to_string(), target.clone());
         Ok(target)
@@ -529,12 +619,24 @@ impl Main {
         Ok(info)
     }
 
-    /// "Avalonia: Select Preview Project…": forgets the startup project
-    /// remembered for the workspace, evicts the preview caches of `path`, and
-    /// re-runs the preview resolution so the selection box opens again.
-    pub(super) fn select_preview_project(&mut self, ctx: &Invocation, project: &Project, path: &str) {
+    /// The dropdown's `select-startup-project` message: remembers the chosen
+    /// project for the workspace, evicts the preview caches of `path` so the
+    /// new startup project is re-evaluated, clears the gate failure, and
+    /// restarts the previewer from it. A stale csproj changes nothing.
+    fn select_startup_project(
+        &mut self,
+        ctx: &Invocation,
+        project: &Project,
+        path: &str,
+        chosen: &str,
+        page: &PreviewPage,
+    ) {
+        let Ok(csproj) = self.preview_project(project, path) else { return };
+        let Ok(info) = self.preview_build(project, &csproj) else { return };
+        let Ok(candidates) = self.preview_candidate_set(project, &csproj, &info) else { return };
+        let Some(found) = candidates.iter().find(|candidate| same_path(&candidate.csproj, chosen)).cloned() else { return };
         let key = project_key(project);
-        let _ = host::storage::delete(&preview_choice_storage_key(&key));
+        let _ = host::storage::set(&preview_choice_storage_key(&key), &found.csproj);
         let path_key = preview_path_key(path);
         if let Some(csproj) = self.preview_projects.remove(&path_key) {
             self.builds.remove(&csproj);
@@ -544,7 +646,9 @@ impl Main {
         }
         self.windows.entry(key.clone()).or_default().preview_failures.remove(&path_key);
         self.stop_session(&key);
-        self.poll_preview(ctx, &key, project, path, &PreviewPage(PREVIEW_EDITOR_ID));
+        // The re-resolution inside poll_preview re-posts the dropdown with
+        // the new selection and restarts the previewer from it.
+        self.poll_preview(ctx, &key, project, path, page);
     }
 
     pub(super) fn on_active_editor(&mut self, project: &Project, path: &str) {
@@ -625,9 +729,9 @@ impl Main {
         let failed_xaml = stage == "xaml";
         if stage == "start" || stage == "project" {
             if stage == "project" {
-                // Retry after a non-Desktop choice re-opens the selection
-                // box: forget the startup project remembered for the
-                // workspace and re-evaluate the preview caches.
+                // Retry after a non-Desktop choice: forget the startup
+                // project remembered for the workspace and re-evaluate the
+                // preview caches, so the dropdown resolution runs again.
                 let _ = host::storage::delete(&preview_choice_storage_key(key));
             }
             if let Some(csproj) = self.preview_projects.remove(&path_key) {
@@ -644,7 +748,10 @@ impl Main {
 
     fn prepare_preview(&mut self, key: &str, project: &Project, path: &str, page: &PreviewPage) -> Result<bool, PreviewErr> {
         let csproj = self.preview_project(project, path)?;
-        let mut target = self.preview_target(project, &csproj)?;
+        let Some(mut target) = self.preview_target(project, &csproj, page)? else {
+            // Awaiting the toolbar dropdown selection: no preview this round.
+            return Ok(false);
+        };
         if self.sessions.get(key).is_some_and(|session| !same_path(&session.csproj, &csproj)) {
             self.stop_session(key);
         }
@@ -670,7 +777,10 @@ impl Main {
         if target.startup.host_app.is_empty() {
             self.preview_targets.remove(&csproj);
             self.builds.remove(&target.startup_project);
-            target = self.preview_target(project, &csproj)?;
+            let Some(retried) = self.preview_target(project, &csproj, page)? else {
+                return Ok(false);
+            };
+            target = retried;
             if target.startup.host_app.is_empty() {
                 return Err(PreviewErr::Failed(Error::Failed(format!("{} does not provide the Avalonia designer host. Check the Avalonia package reference and restore the startup project.", base_name(&target.startup_project)))));
             }
@@ -685,8 +795,6 @@ impl Main {
         match self.prepare_preview(key, project, path, page) {
             Ok(true) => {}
             Ok(false) => return,
-            // The selection box was dismissed: wait for the next poll.
-            Err(PreviewErr::Cancelled) => return,
             Err(PreviewErr::NotDesktop(message)) => {
                 self.fail_preview(key, path, json!({ "op": "failed", "stage": "project", "message": message }));
                 return;
@@ -977,6 +1085,7 @@ impl Main {
             if self.preview_failure(&key, &path).is_none() {
                 self.send_preview_snapshot(&key, &path, &page, true);
             }
+            self.sync_startup_projects(&project, &path, &page);
         }
         match op {
             "hello" | "poll" | "restart" => {
@@ -1018,6 +1127,11 @@ impl Main {
                     if let Ok(input) = forward_input_message(&message) {
                         let _ = session.child.write(&format!("{input}\n"));
                     }
+                }
+            }
+            "select-startup-project" => {
+                if let Some(chosen) = message["csproj"].as_str().filter(|chosen| !chosen.is_empty()) {
+                    self.select_startup_project(ctx, &project, &path, chosen, &page);
                 }
             }
             _ => {}
@@ -1460,6 +1574,27 @@ mod tests {
     const SHARED_LIBRARY: &str = "/project/Shared/Views.csproj";
     const SHARED_AXAML: &str = "/project/Shared/Views/Example.axaml";
 
+    /// The storage key of the remembered startup project (project `/project`).
+    const CHOICE_KEY: &str = "preview.startupProject/project";
+
+    /// The `startup-projects` dropdown ops the page received, in order.
+    fn startup_ops(host: &MockHost) -> Vec<Value> {
+        host.view_messages()
+            .iter()
+            .filter_map(|(_, text)| serde_json::from_str::<Value>(text).ok())
+            .filter(|message| message["op"] == "startup-projects")
+            .collect()
+    }
+
+    fn item_names(op: &Value) -> Vec<String> {
+        op["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
     #[test]
     fn single_desktop_head_is_auto_selected_and_remembered() {
         use openidea_plugin::mock::MockHost;
@@ -1470,93 +1605,162 @@ mod tests {
         let invocation = host.invocation();
         let project = invocation.project().unwrap();
         let mut main = Main::default();
+        let page = PreviewPage("test");
         let target = main
-            .preview_target(&project, SHARED_LIBRARY)
+            .preview_target(&project, SHARED_LIBRARY, &page)
+            .expect("the resolution succeeds")
             .expect("the single Desktop head is selected silently");
         assert_eq!(target.startup_project, "/project/Desktop/Desktop.csproj");
         assert!(target.xaml_assembly.ends_with("/Desktop/bin/Debug/net10.0/Views.dll"));
-        assert!(host.pick_calls().is_empty(), "one Desktop candidate never opens the box");
         assert_eq!(
-            host.storage().get("preview.startupProject/project").map(String::as_str),
+            host.storage().get(CHOICE_KEY).map(String::as_str),
             Some("/project/Desktop/Desktop.csproj"),
             "the silent choice is remembered per workspace"
         );
+        let ops = startup_ops(&host);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["show"], true);
+        assert_eq!(ops[0]["selected"], "/project/Desktop/Desktop.csproj");
+        assert_eq!(
+            ops[0]["items"][0]["csproj"],
+            "/project/Desktop/Desktop.csproj",
+            "the resolved choice leads the items"
+        );
+        assert_eq!(item_names(&ops[0]), vec!["Desktop", "Browser"], "Desktop entries come first");
+        assert_eq!(ops[0]["items"][0]["kind"], "Desktop");
+        assert_eq!(ops[0]["items"][1]["kind"], "Browser");
     }
 
     #[test]
-    fn selection_box_lists_every_candidate_desktop_first() {
+    fn ambiguous_choice_posts_the_dropdown_and_waits() {
         use openidea_plugin::mock::MockHost;
         let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:dotnet", "storage"]);
         host.set_project_root(Some("/project"));
         add_library_and_heads(&host, &[("Desktop", None), ("Desktop2", None), ("Browser", Some("browser-wasm"))]);
         mock_xplat_msbuild(&host);
-        host.answer_next_prompt(Some(&["/project/Desktop2/Desktop2.csproj"]));
         let invocation = host.invocation();
         let project = invocation.project().unwrap();
         let mut main = Main::default();
-        let target = main.preview_target(&project, SHARED_LIBRARY).unwrap();
-        assert_eq!(target.startup_project, "/project/Desktop2/Desktop2.csproj");
-        let calls = host.pick_calls();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(
-            calls[0].labels,
-            vec!["Desktop — Desktop", "Desktop2 — Desktop", "Browser — Browser"],
-            "every candidate is offered as <project> — <kind>, Desktop entries first"
+        let page = PreviewPage("test");
+        let target = main.preview_target(&project, SHARED_LIBRARY, &page).unwrap();
+        assert!(target.is_none(), "an ambiguous choice waits for the dropdown");
+        let ops = startup_ops(&host);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["show"], true);
+        assert!(ops[0]["selected"].is_null(), "nothing is preselected while the choice is awaited");
+        assert_eq!(item_names(&ops[0]), vec!["Desktop", "Desktop2", "Browser"]);
+        assert_eq!(ops[0]["items"][1]["csproj"], "/project/Desktop2/Desktop2.csproj");
+        assert_eq!(ops[0]["items"][2]["kind"], "Browser");
+        assert!(
+            host.view_messages().iter().any(|(_, text)| {
+                serde_json::from_str::<Value>(text).is_ok_and(|message| {
+                    message["op"] == "status"
+                        && message["text"] == "Choose the preview startup project in the toolbar."
+                        && message["zh"] == "在工具栏选择预览启动项目。"
+                })
+            }),
+            "the pane asks for the toolbar dropdown"
         );
-        assert_eq!(
-            calls[0].descriptions,
-            vec![
-                Some("Desktop/Desktop.csproj".into()),
-                Some("Desktop2/Desktop2.csproj".into()),
-                Some("Browser/Browser.csproj".into()),
-            ],
-            "the description is the project-relative .csproj path"
-        );
-        assert_eq!(
-            host.storage().get("preview.startupProject/project").map(String::as_str),
-            Some("/project/Desktop2/Desktop2.csproj"),
-            "the picked project is remembered"
-        );
+        assert!(!host.storage().contains_key(CHOICE_KEY), "waiting remembers nothing");
     }
 
     #[test]
-    fn non_desktop_choice_latches_and_retry_reopens_the_box() {
+    fn dropdown_selection_starts_preview_and_ignores_stale_csproj() {
         use openidea_plugin::mock::MockHost;
         let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:dotnet", "storage"]);
         host.set_project_root(Some("/project"));
         add_library_and_heads(&host, &[("Desktop", None), ("Desktop2", None), ("Browser", Some("browser-wasm"))]);
         mock_xplat_msbuild(&host);
         host.open_editor(SHARED_AXAML, "axaml", "<Window/>", &[]);
-        host.answer_next_prompt(Some(&["/project/Browser/Browser.csproj"]));
+        add_head_outputs(&host, "Desktop2");
         let invocation = host.invocation();
         let project = invocation.project().unwrap();
         let key = project_key(&project);
         let mut main = Main::default();
-        let page = PreviewPage("test");
-        main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
+        let poll = r#"{"client":"test","op":"poll"}"#;
+        main.handle_preview_message(poll, &invocation);
+        assert_eq!(startup_ops(&host).len(), 1, "the first poll posts the candidate list");
+        assert!(main.sessions.is_empty(), "the preview waits for the dropdown");
+        assert!(main.preview_failure(&key, SHARED_AXAML).is_none());
+
+        main.handle_preview_message(
+            r#"{"client":"test","op":"select-startup-project","csproj":"/project/Desktop2/Desktop2.csproj"}"#,
+            &invocation,
+        );
+        assert!(main.sessions.contains_key(&key), "the dropdown selection restarts the previewer");
+        assert_eq!(
+            host.storage().get(CHOICE_KEY).map(String::as_str),
+            Some("/project/Desktop2/Desktop2.csproj"),
+            "the dropdown choice is remembered"
+        );
+        assert_eq!(main.preview_targets[SHARED_LIBRARY].startup_project, "/project/Desktop2/Desktop2.csproj");
+        let ops = startup_ops(&host);
+        assert!(ops.len() >= 2);
+        assert_eq!(
+            ops[ops.len() - 1]["selected"],
+            "/project/Desktop2/Desktop2.csproj",
+            "the dropdown re-posts with the new selection"
+        );
+        assert_eq!(
+            ops[ops.len() - 1]["items"][0]["csproj"],
+            "/project/Desktop2/Desktop2.csproj",
+            "the resolved choice leads the items"
+        );
+
+        main.handle_preview_message(
+            r#"{"client":"test","op":"select-startup-project","csproj":"/project/Gone/Gone.csproj"}"#,
+            &invocation,
+        );
+        assert_eq!(startup_ops(&host).len(), ops.len(), "a stale csproj changes nothing");
+        assert_eq!(main.sessions.len(), 1);
+    }
+
+    #[test]
+    fn non_desktop_selection_latches_and_retry_forgets_the_choice() {
+        use openidea_plugin::mock::MockHost;
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:dotnet", "storage"]);
+        host.set_project_root(Some("/project"));
+        add_library_and_heads(&host, &[("Desktop", None), ("Desktop2", None), ("Browser", Some("browser-wasm"))]);
+        mock_xplat_msbuild(&host);
+        host.open_editor(SHARED_AXAML, "axaml", "<Window/>", &[]);
+        let invocation = host.invocation();
+        let project = invocation.project().unwrap();
+        let key = project_key(&project);
+        let mut main = Main::default();
+        main.handle_preview_message(r#"{"client":"test","op":"poll"}"#, &invocation);
+        main.handle_preview_message(
+            r#"{"client":"test","op":"select-startup-project","csproj":"/project/Browser/Browser.csproj"}"#,
+            &invocation,
+        );
         assert!(main.sessions.is_empty(), "no previewer bridge starts for a non-Desktop head");
-        assert_eq!(host.process_runs().len(), 1, "only the library's MSBuild evaluation ran");
         let failure = main.preview_failure(&key, SHARED_AXAML).expect("the choice latches a failure").clone();
         assert_eq!(failure["stage"], "project");
         let message = failure["message"].as_str().unwrap();
         assert!(message.contains("Browser is Browser"), "{message}");
-        assert!(message.contains("Choose a Desktop project"), "{message}");
+        assert!(message.contains("toolbar dropdown"), "{message}");
+        assert_eq!(
+            host.storage().get(CHOICE_KEY).map(String::as_str),
+            Some("/project/Browser/Browser.csproj")
+        );
 
         main.reset_preview(&key, SHARED_AXAML);
         assert!(main.preview_failure(&key, SHARED_AXAML).is_none());
+        assert!(!host.storage().contains_key(CHOICE_KEY), "Retry forgets the remembered choice");
+        main.handle_preview_message(r#"{"client":"test","op":"poll"}"#, &invocation);
         assert!(
-            !host.storage().contains_key("preview.startupProject/project"),
-            "Retry forgets the remembered choice so the box shows again"
+            main.preview_failure(&key, SHARED_AXAML).is_none(),
+            "the retry re-asks via the dropdown instead of latching again"
         );
+        assert!(main.sessions.is_empty());
+        assert!(!main.preview_targets.contains_key(SHARED_LIBRARY));
+
         add_head_outputs(&host, "Desktop");
-        host.answer_next_prompt(Some(&["/project/Desktop/Desktop.csproj"]));
-        main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
-        assert_eq!(host.pick_calls().len(), 2, "Retry re-opens the selection box");
-        assert!(main.sessions.contains_key(&key));
-        assert_eq!(
-            main.preview_targets[SHARED_LIBRARY].startup_project,
-            "/project/Desktop/Desktop.csproj"
+        main.handle_preview_message(
+            r#"{"client":"test","op":"select-startup-project","csproj":"/project/Desktop/Desktop.csproj"}"#,
+            &invocation,
         );
+        assert!(main.sessions.contains_key(&key));
+        assert_eq!(main.preview_targets[SHARED_LIBRARY].startup_project, "/project/Desktop/Desktop.csproj");
     }
 
     #[test]
@@ -1567,27 +1771,42 @@ mod tests {
         add_library_and_heads(&host, &[("Desktop", None), ("Browser", Some("browser-wasm"))]);
         mock_xplat_msbuild(&host);
         host.open_editor(SHARED_AXAML, "axaml", "<Window/>", &[]);
-        host::storage::set("preview.startupProject/project", "/project/Browser/Browser.csproj").unwrap();
+        host::storage::set(CHOICE_KEY, "/project/Browser/Browser.csproj").unwrap();
         let invocation = host.invocation();
         let project = invocation.project().unwrap();
         let key = project_key(&project);
         let mut main = Main::default();
-        let page = PreviewPage("test");
-        main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
-        assert!(host.pick_calls().is_empty(), "a remembered launchable choice is reused without the box");
+        main.handle_preview_message(r#"{"client":"test","op":"poll"}"#, &invocation);
+        // The remembered Browser head is reused: the dropdown preselects it
+        // and the gate explains it — without re-asking.
+        let ops = startup_ops(&host);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["selected"], "/project/Browser/Browser.csproj");
+        assert_eq!(
+            ops[0]["items"][0]["csproj"],
+            "/project/Browser/Browser.csproj",
+            "the remembered choice leads the items even when it is not Desktop"
+        );
         assert_eq!(main.preview_failure(&key, SHARED_AXAML).unwrap()["stage"], "project");
         assert!(main.sessions.is_empty(), "the remembered non-Desktop head never starts a bridge");
 
         main.reset_preview(&key, SHARED_AXAML);
         add_head_outputs(&host, "Desktop");
-        main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
-        assert!(host.pick_calls().is_empty(), "after Retry the single Desktop head is selected silently");
+        main.handle_preview_message(r#"{"client":"test","op":"poll"}"#, &invocation);
+        assert_eq!(
+            host.storage().get(CHOICE_KEY).map(String::as_str),
+            Some("/project/Desktop/Desktop.csproj"),
+            "after Retry the single Desktop head is selected silently and remembered"
+        );
         assert!(main.sessions.contains_key(&key));
         assert_eq!(main.preview_targets[SHARED_LIBRARY].startup_project, "/project/Desktop/Desktop.csproj");
+        let ops = startup_ops(&host);
+        assert_eq!(ops[ops.len() - 1]["selected"], "/project/Desktop/Desktop.csproj");
+        assert_eq!(ops[ops.len() - 1]["items"][0]["csproj"], "/project/Desktop/Desktop.csproj");
     }
 
     #[test]
-    fn dismissing_the_selection_box_reasks_on_the_next_poll() {
+    fn ambiguous_choice_latches_nothing_across_polls() {
         use openidea_plugin::mock::MockHost;
         let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:dotnet", "storage"]);
         host.set_project_root(Some("/project"));
@@ -1598,14 +1817,13 @@ mod tests {
         let key = project_key(&project);
         let mut main = Main::default();
         let page = PreviewPage("test");
-        // No scripted answer: the mock dismisses the box.
         main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
-        assert_eq!(host.pick_calls().len(), 1);
-        assert!(main.preview_failure(&key, SHARED_AXAML).is_none(), "cancelling latches no failure");
+        main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
+        assert!(main.preview_failure(&key, SHARED_AXAML).is_none(), "waiting latches no failure");
         assert!(main.sessions.is_empty());
-        assert!(!host.storage().contains_key("preview.startupProject/project"));
-        main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
-        assert_eq!(host.pick_calls().len(), 2, "the next poll asks again");
+        assert!(!host.storage().contains_key(CHOICE_KEY));
+        assert_eq!(startup_ops(&host).len(), 1, "the cached candidate list is not re-posted every poll");
+        assert_eq!(host.process_runs().len(), 1, "the library is evaluated once");
     }
 
     #[test]
@@ -1633,46 +1851,90 @@ mod tests {
         let invocation = host.invocation();
         let project = invocation.project().unwrap();
         let mut main = Main::default();
-        let target = main.preview_target(&project, "/project/App/App.csproj").unwrap();
+        let page = PreviewPage("test");
+        let target = main
+            .preview_target(&project, "/project/App/App.csproj", &page)
+            .unwrap()
+            .expect("the only launchable project previews from itself");
         assert_eq!(target.startup_project, "/project/App/App.csproj");
-        assert!(host.pick_calls().is_empty());
+        let ops = startup_ops(&host);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["show"], false, "the dropdown stays hidden for a single launchable project");
         assert!(host.storage().is_empty(), "a single-project workspace remembers nothing");
     }
 
     #[test]
-    fn select_preview_project_command_reopens_the_box_and_evicts_caches() {
-        use openidea_plugin::{Plugin, mock::MockHost};
+    fn hello_reposts_the_cached_dropdown_state() {
+        use openidea_plugin::mock::MockHost;
         let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:dotnet", "storage"]);
         host.set_project_root(Some("/project"));
         add_library_and_heads(&host, &[("Desktop", None), ("Desktop2", None), ("Browser", Some("browser-wasm"))]);
         mock_xplat_msbuild(&host);
         host.open_editor(SHARED_AXAML, "axaml", "<Window/>", &[]);
-        host::storage::set("preview.startupProject/project", "/project/Desktop/Desktop.csproj").unwrap();
-        add_head_outputs(&host, "Desktop");
+        let invocation = host.invocation();
+        let mut main = Main::default();
+        main.handle_preview_message(r#"{"client":"test","op":"poll"}"#, &invocation);
+        assert_eq!(startup_ops(&host).len(), 1);
+
+        // A reopened page (hello/snapshot) re-receives the dropdown state.
+        main.handle_preview_message(r#"{"client":"test","op":"hello"}"#, &invocation);
+        let ops = startup_ops(&host);
+        assert_eq!(ops.len(), 2, "hello re-posts the dropdown for the reopened page");
+        assert!(ops[1]["selected"].is_null());
+        assert_eq!(item_names(&ops[1]), vec!["Desktop", "Desktop2", "Browser"]);
+
+        host::storage::set(CHOICE_KEY, "/project/Desktop/Desktop.csproj").unwrap();
+        main.handle_preview_message(r#"{"client":"test","op":"hello"}"#, &invocation);
+        let ops = startup_ops(&host);
+        assert!(ops.len() >= 3);
+        assert_eq!(ops[ops.len() - 1]["show"], true);
+        assert_eq!(ops[ops.len() - 1]["selected"], "/project/Desktop/Desktop.csproj");
+    }
+
+    #[test]
+    fn candidate_sets_are_enumerated_once_per_workspace() {
+        use openidea_plugin::{Event, Plugin, mock::MockHost};
+        let host = MockHost::install().with_capabilities(&["project.read", "editor.read", "process:dotnet", "storage"]);
+        host.set_project_root(Some("/project"));
+        add_library_and_heads(&host, &[("Desktop", None), ("Browser", Some("browser-wasm"))]);
+        mock_xplat_msbuild(&host);
         let invocation = host.invocation();
         let project = invocation.project().unwrap();
         let key = project_key(&project);
         let mut main = Main::default();
         let page = PreviewPage("test");
         main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
-        assert!(main.sessions.contains_key(&key));
-        assert!(host.pick_calls().is_empty(), "the remembered Desktop head starts the preview silently");
+        let ops = startup_ops(&host);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(item_names(&ops[0]), vec!["Desktop", "Browser"]);
 
-        host.answer_next_prompt(Some(&["/project/Desktop2/Desktop2.csproj"]));
-        add_head_outputs(&host, "Desktop2");
-        main.run_command("select-preview-project", &invocation, None).unwrap();
-        let calls = host.pick_calls();
-        assert_eq!(calls.len(), 1, "the command re-opens the selection box");
-        assert_eq!(calls[0].labels[0], "Desktop — Desktop");
-        assert_eq!(
-            host.storage().get("preview.startupProject/project").map(String::as_str),
-            Some("/project/Desktop2/Desktop2.csproj")
+        // A new head appears: the cached candidate set is reused.
+        host.add_file(
+            "/project/Extra/Extra.csproj",
+            r#"<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include="../Shared/Views.csproj" /></ItemGroup></Project>"#,
         );
+        main.poll_preview(&invocation, &key, &project, SHARED_AXAML, &page);
         assert_eq!(
-            main.preview_targets[SHARED_LIBRARY].startup_project,
-            "/project/Desktop2/Desktop2.csproj",
-            "the evicted caches re-evaluate with the new startup project"
+            main.preview_candidates.get(SHARED_LIBRARY).unwrap().len(),
+            2,
+            "the cached candidate set ignores new files"
         );
-        assert_eq!(main.sessions.len(), 1);
+        let ops = startup_ops(&host);
+        assert_eq!(item_names(ops.last().unwrap()), vec!["Desktop", "Browser"]);
+
+        // Closing the workspace invalidates the cached candidate set.
+        main.handle_events(&[Event::ProjectClosed("/project".into())], &invocation);
+        assert!(
+            main.preview_candidates.is_empty(),
+            "closing the workspace invalidates the cached candidate set"
+        );
+        let info = main.preview_build(&project, SHARED_LIBRARY).unwrap();
+        let candidates = main.preview_candidate_set(&project, SHARED_LIBRARY, &info).unwrap();
+        let names: Vec<String> = candidates.iter().map(|candidate| project_stem(&candidate.csproj)).collect();
+        assert_eq!(
+            names,
+            vec!["Desktop", "Extra", "Browser"],
+            "the reopened workspace re-enumerates the candidates"
+        );
     }
 }
