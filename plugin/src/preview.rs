@@ -466,13 +466,23 @@ impl Main {
     }
 
     /// Posts the toolbar dropdown state: the candidate launchable projects
-    /// (Desktop first) with `selected` preselected — null while the choice is
-    /// awaited. `show` is false when there is nothing to choose.
+    /// with `selected` preselected — null while the choice is awaited.
+    /// `show` is false when there is nothing to choose. A resolved choice
+    /// leads the list (coordinator ruling #123), so the page's
+    /// selected-else-first-item fallback always displays the right selection;
+    /// without one, Desktop entries come first.
     fn post_startup_projects(&self, page: &PreviewPage, items: &[LaunchableProject], show: bool, selected: Option<&str>) {
+        let mut ordered: Vec<&LaunchableProject> = items.iter().collect();
+        if let Some(selected) = selected
+            && let Some(position) = ordered.iter().position(|candidate| same_path(&candidate.csproj, selected))
+        {
+            let chosen = ordered.remove(position);
+            ordered.insert(0, chosen);
+        }
         page.post(json!({
             "op": "startup-projects",
             "show": show,
-            "items": items
+            "items": ordered
                 .iter()
                 .map(|candidate| json!({
                     "csproj": candidate.csproj,
@@ -1611,6 +1621,11 @@ mod tests {
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0]["show"], true);
         assert_eq!(ops[0]["selected"], "/project/Desktop/Desktop.csproj");
+        assert_eq!(
+            ops[0]["items"][0]["csproj"],
+            "/project/Desktop/Desktop.csproj",
+            "the resolved choice leads the items"
+        );
         assert_eq!(item_names(&ops[0]), vec!["Desktop", "Browser"], "Desktop entries come first");
         assert_eq!(ops[0]["items"][0]["kind"], "Desktop");
         assert_eq!(ops[0]["items"][1]["kind"], "Browser");
@@ -1685,6 +1700,11 @@ mod tests {
             ops[ops.len() - 1]["selected"],
             "/project/Desktop2/Desktop2.csproj",
             "the dropdown re-posts with the new selection"
+        );
+        assert_eq!(
+            ops[ops.len() - 1]["items"][0]["csproj"],
+            "/project/Desktop2/Desktop2.csproj",
+            "the resolved choice leads the items"
         );
 
         main.handle_preview_message(
@@ -1762,6 +1782,11 @@ mod tests {
         let ops = startup_ops(&host);
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0]["selected"], "/project/Browser/Browser.csproj");
+        assert_eq!(
+            ops[0]["items"][0]["csproj"],
+            "/project/Browser/Browser.csproj",
+            "the remembered choice leads the items even when it is not Desktop"
+        );
         assert_eq!(main.preview_failure(&key, SHARED_AXAML).unwrap()["stage"], "project");
         assert!(main.sessions.is_empty(), "the remembered non-Desktop head never starts a bridge");
 
@@ -1777,6 +1802,7 @@ mod tests {
         assert_eq!(main.preview_targets[SHARED_LIBRARY].startup_project, "/project/Desktop/Desktop.csproj");
         let ops = startup_ops(&host);
         assert_eq!(ops[ops.len() - 1]["selected"], "/project/Desktop/Desktop.csproj");
+        assert_eq!(ops[ops.len() - 1]["items"][0]["csproj"], "/project/Desktop/Desktop.csproj");
     }
 
     #[test]
