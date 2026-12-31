@@ -243,8 +243,10 @@
   }
 
   // Repopulate the startup-project dropdown from the plugin's item list. The
-  // plugin re-posts the op after every change, so the last choice is kept in
-  // selectedCsproj; otherwise the first item is selected WITHOUT a change event.
+  // plugin re-posts the op after every change and now carries a `selected`
+  // field with its resolved choice; selection prefers that, then the page's
+  // remembered selection (selectedCsproj), then the first item — always set
+  // WITHOUT firing a change event.
   function renderStartupProjects(msg) {
     startupItems = (msg && msg.show === true && msg.items && msg.items.length) ? msg.items : [];
     if (!startupItems.length) {
@@ -259,12 +261,16 @@
       opt.textContent = (item.name || item.csproj || "") + " — " + kindLabel(item.kind);
       startupSel.appendChild(opt);
     }
-    var keep = selectedCsproj;
-    var found = false;
-    for (var j = 0; j < startupItems.length; j++) {
-      if (startupItems[j].csproj === keep) { found = true; break; }
+    var preferred = [msg ? msg.selected : null, selectedCsproj];
+    var want = null;
+    for (var c = 0; c < preferred.length && want === null; c++) {
+      for (var j = 0; j < startupItems.length; j++) {
+        if (preferred[c] && startupItems[j].csproj === preferred[c]) { want = preferred[c]; break; }
+      }
     }
-    startupSel.value = found ? keep : (startupItems[0].csproj || "");
+    if (want === null) want = startupItems[0].csproj || "";
+    selectedCsproj = want;
+    startupSel.value = want;
     startupSel.style.display = "inline-block";
   }
 
