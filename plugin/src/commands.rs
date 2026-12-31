@@ -198,22 +198,6 @@ pub(super) fn run_command(
             host::open_settings(None)?;
             Ok(None)
         }
-        "select-preview-project" => {
-            if !preview_enabled() {
-                main.enter_preview_disabled();
-                host::notify(NotificationLevel::Info, "Avalonia", preview_disabled_notice());
-                let _ = host::open_settings(None);
-            } else if let (Some(project), Some(path)) = (ctx.project(), focused_axaml(ctx)) {
-                main.select_preview_project(ctx, &project, &path);
-            } else {
-                host::notify(
-                    NotificationLevel::Info,
-                    "Avalonia",
-                    "Open an .axaml file first, then run Avalonia: Select Preview Project… to choose the project the preview renders from.",
-                );
-            }
-            Ok(None)
-        }
         "new-project" => main.new_project(ctx),
         "new-user-control" => main.create_paired_files(ctx, arg, "UserControl"),
         "new-window" => main.create_paired_files(ctx, arg, "Window"),
